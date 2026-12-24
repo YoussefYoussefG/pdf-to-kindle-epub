@@ -48,6 +48,19 @@ export default function RootLayout({
     >
       <head>
         <script dangerouslySetInnerHTML={{ __html: themeInitScript }} />
+        <script
+          data-name="BMC-Widget"
+          data-cfasync="false"
+          src="https://cdnjs.buymeacoffee.com/1.0.0/widget.prod.min.js"
+          data-id="focuswithyoussef"
+          data-description="Support me on Buy me a coffee!"
+          data-message="Thank you For you Support! Really Appreciated !"
+          data-color="#5F7FFF"
+          data-position="Right"
+          data-x_margin="18"
+          data-y_margin="18"
+          defer
+        />
       </head>
       <body className="min-h-screen bg-[#FAF7F2] text-[#1C1917] transition-colors duration-200 dark:bg-[#141210] dark:text-[#F5F0E8]">
         {children}

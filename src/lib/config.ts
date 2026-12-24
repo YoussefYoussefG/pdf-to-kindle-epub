@@ -1,5 +1,6 @@
-export const KOFI_URL =
-  process.env.NEXT_PUBLIC_KOFI_URL || "https://ko-fi.com/yourhandle";
+export const BUYMEACOFFEE_URL =
+  process.env.NEXT_PUBLIC_BUYMEACOFFEE_URL ||
+  "https://www.buymeacoffee.com/focuswithyoussef";
 
 export const SEND_TO_KINDLE_URL = "https://www.amazon.com/sendtokindle";
 

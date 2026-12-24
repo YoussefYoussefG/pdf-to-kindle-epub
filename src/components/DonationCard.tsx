@@ -1,9 +1,17 @@
 "use client";
 
-import { Coffee, ExternalLink } from "lucide-react";
-import { KOFI_URL } from "@/lib/config";
+import { Coffee } from "lucide-react";
+import { BUYMEACOFFEE_URL } from "@/lib/config";
 
 export function DonationCard() {
+  const handleSupportClick = (event: React.MouseEvent<HTMLAnchorElement>) => {
+    const widgetBtn = document.getElementById("bmc-wbtn");
+    if (widgetBtn) {
+      event.preventDefault();
+      widgetBtn.click();
+    }
+  };
+
   return (
     <div className="rounded-2xl border border-amber-800/15 bg-[#FBF4E9] p-4 shadow-xs transition-all dark:border-amber-500/20 dark:bg-[#231D16]">
       <div className="flex items-start gap-3">
@@ -16,14 +24,14 @@ export function DonationCard() {
             you time, consider buying me a coffee.
           </p>
           <a
-            href={KOFI_URL}
+            href={BUYMEACOFFEE_URL}
             target="_blank"
             rel="noopener noreferrer"
+            onClick={handleSupportClick}
             className="mt-3 inline-flex items-center gap-1.5 rounded-lg border border-amber-800/20 bg-white px-3.5 py-1.5 text-xs font-semibold text-amber-900 shadow-xs transition-colors hover:bg-amber-50 dark:border-amber-400/25 dark:bg-[#2E261D] dark:text-amber-200 dark:hover:bg-[#3A3024]"
           >
             <Coffee className="h-3.5 w-3.5" />
-            Buy me a coffee on Ko-fi
-            <ExternalLink className="h-3 w-3 opacity-70" />
+            Buy me a coffee
           </a>
         </div>
       </div>

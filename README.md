@@ -21,10 +21,10 @@ npm run dev
 
 ## Configuration
 
-Set your Ko-fi donation link (shown only after conversion completes) via environment variable:
+The built-in **Buy Me a Coffee** widget (`focuswithyoussef`) is embedded in `src/app/layout.tsx`. You can override the fallback donation URL (shown in the post-conversion card) via:
 
 ```env
-NEXT_PUBLIC_KOFI_URL=https://ko-fi.com/<your-handle>
+NEXT_PUBLIC_BUYMEACOFFEE_URL=https://www.buymeacoffee.com/focuswithyoussef
 ```
 
-On Vercel, add `NEXT_PUBLIC_KOFI_URL` under **Project Settings → Environment Variables** and redeploy.
+On Vercel, add `NEXT_PUBLIC_BUYMEACOFFEE_URL` under **Project Settings → Environment Variables** and redeploy.
