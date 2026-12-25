@@ -138,7 +138,7 @@ export function SupportNotice({
         hoveringRef.current = false;
         scheduleHide(1800);
       }}
-      className={`fixed right-[94px] bottom-[20px] z-[9998] max-w-[260px] origin-bottom-right rounded-2xl border border-[#E5DDD0] bg-white px-3.5 py-2.5 text-xs leading-snug text-[#1C1917] shadow-lg transition-all duration-250 ease-out dark:border-[#3A332C] dark:bg-[#231D16] dark:text-[#F5F0E8] ${
+      className={`fixed right-[94px] bottom-[20px] z-[9998] max-w-[295px] origin-bottom-right rounded-2xl border border-[#E5DDD0] bg-white px-4 py-3 text-sm leading-relaxed text-[#1C1917] shadow-lg transition-all duration-250 ease-out dark:border-[#3A332C] dark:bg-[#231D16] dark:text-[#F5F0E8] ${
         visible
           ? "pointer-events-auto scale-100 opacity-100"
           : "pointer-events-none scale-75 opacity-0"
@@ -169,7 +169,7 @@ export function SupportNotice({
           aria-label="Close"
           className="mt-0.5 shrink-0 cursor-pointer rounded-md p-0.5 text-[#8A8178] transition-colors hover:bg-[#F3EDE2] hover:text-[#1C1917] dark:hover:bg-[#332E29] dark:hover:text-[#F5F0E8]"
         >
-          <X className="h-3.5 w-3.5" />
+          <X className="h-4 w-4" />
         </button>
       </div>
     </div>
