@@ -1,15 +1,20 @@
 "use client";
 
-import { useState } from "react";
+import React, { useState } from "react";
 import {
   AlertTriangle,
   BookOpenText,
   ChevronDown,
   ChevronUp,
   List,
+  Loader2,
+  ScanText,
 } from "lucide-react";
 import {
   isRtlLanguage,
+  mergeAdjacentSpans,
+  wrapArabicBidiSegments,
+  type InlineSpan,
   type ProcessedBook,
   type TextQualityReport,
 } from "@/lib/pdfToKindleEpub";
@@ -21,6 +26,35 @@ interface ChapterPreviewProps {
   bookLanguage: string;
   textQuality: TextQualityReport;
   strings: UiStrings;
+  onRunOcr?: () => void;
+  isOcrRunning?: boolean;
+}
+
+function renderInlineSpans(
+  spans: InlineSpan[],
+  isRtl: boolean,
+  omitBold = false
+): React.ReactNode {
+  const merged = mergeAdjacentSpans(spans);
+  return merged.map((span, idx) => {
+    const content: React.ReactNode = isRtl
+      ? wrapArabicBidiSegments(span.text).map((seg, segIdx) =>
+          seg.isLtr ? (
+            <bdi key={segIdx} dir="ltr">
+              {seg.text}
+            </bdi>
+          ) : (
+            <React.Fragment key={segIdx}>{seg.text}</React.Fragment>
+          )
+        )
+      : span.text;
+
+    let node: React.ReactNode = content;
+    if (span.code) node = <code>{node}</code>;
+    if (span.italic) node = <em>{node}</em>;
+    if (span.bold && !omitBold) node = <strong>{node}</strong>;
+    return <React.Fragment key={idx}>{node}</React.Fragment>;
+  });
 }
 
 export function ChapterPreview({
@@ -29,6 +63,8 @@ export function ChapterPreview({
   bookLanguage,
   textQuality,
   strings,
+  onRunOcr,
+  isOcrRunning = false,
 }: ChapterPreviewProps) {
   const [showToc, setShowToc] = useState(false);
   const firstChapter = book.chapters[0];
@@ -75,7 +111,7 @@ export function ChapterPreview({
         </div>
       </div>
 
-      {/* Anti-hallucination / unreadable text warning */}
+      {/* Anti-hallucination / unreadable text warning + optional local OCR */}
       {textQuality.status !== "ok" && (
         <div
           role="alert"
@@ -83,7 +119,7 @@ export function ChapterPreview({
         >
           <div className="flex items-start gap-2.5">
             <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700 dark:text-amber-300" />
-            <div className="space-y-1">
+            <div className="space-y-1.5">
               <p className="font-semibold">{strings.unreadableBannerTitle}</p>
               <p className="leading-relaxed">
                 {textQuality.status === "scanned"
@@ -93,6 +129,26 @@ export function ChapterPreview({
               <p className="text-[11px] opacity-85">
                 {strings.antiHallucinationNote}
               </p>
+              {onRunOcr && (
+                <button
+                  type="button"
+                  onClick={onRunOcr}
+                  disabled={isOcrRunning}
+                  className="mt-1 inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-[#9A3412] px-3 py-1.5 text-[11px] font-semibold text-white transition-colors hover:bg-[#7C2D12] disabled:cursor-not-allowed disabled:opacity-60 dark:bg-[#C2410C] dark:hover:bg-[#9A3412]"
+                >
+                  {isOcrRunning ? (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      {strings.runningOcrButton}
+                    </>
+                  ) : (
+                    <>
+                      <ScanText className="h-3.5 w-3.5" />
+                      {strings.runOcrButton}
+                    </>
+                  )}
+                </button>
+              )}
             </div>
           </div>
         </div>
@@ -137,12 +193,58 @@ export function ChapterPreview({
             {previewBlocks.length > 0 ? (
               previewBlocks.map((block, index) => {
                 if (block.type === "h1") {
-                  return <h1 key={index}>{block.text}</h1>;
+                  return (
+                    <h1 key={index}>
+                      {renderInlineSpans(block.spans, isRtl, true)}
+                    </h1>
+                  );
                 }
                 if (block.type === "h2") {
-                  return <h2 key={index}>{block.text}</h2>;
+                  return (
+                    <h2 key={index}>
+                      {renderInlineSpans(block.spans, isRtl, true)}
+                    </h2>
+                  );
                 }
-                return <p key={index}>{block.text}</p>;
+                if (block.type === "blockquote") {
+                  return (
+                    <blockquote key={index}>
+                      {block.paragraphs.map((para, pIdx) => (
+                        <p key={pIdx}>
+                          {renderInlineSpans(para.spans, isRtl)}
+                        </p>
+                      ))}
+                    </blockquote>
+                  );
+                }
+                if (block.type === "ul") {
+                  return (
+                    <ul key={index}>
+                      {block.items.map((item, iIdx) => (
+                        <li key={iIdx}>
+                          {renderInlineSpans(item.spans, isRtl)}
+                        </li>
+                      ))}
+                    </ul>
+                  );
+                }
+                if (block.type === "ol") {
+                  return (
+                    <ol key={index}>
+                      {block.items.map((item, iIdx) => (
+                        <li key={iIdx}>
+                          {renderInlineSpans(item.spans, isRtl)}
+                        </li>
+                      ))}
+                    </ol>
+                  );
+                }
+                if (block.type === "p") {
+                  return (
+                    <p key={index}>{renderInlineSpans(block.spans, isRtl)}</p>
+                  );
+                }
+                return null;
               })
             ) : (
               <p>{strings.noReadableText}</p>

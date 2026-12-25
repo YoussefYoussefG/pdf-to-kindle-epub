@@ -33,6 +33,7 @@ export interface UiStrings {
   statusLoading: string;
   statusCover: string;
   statusExtracting: (current: number, total: number) => string;
+  statusOcr: (current: number, total: number) => string;
   statusReady: string;
   bookDetailsHeading: string;
   noCoverLabel: string;
@@ -79,6 +80,8 @@ export interface UiStrings {
   scannedReason: string;
   corruptedReason: string;
   antiHallucinationNote: string;
+  runOcrButton: string;
+  runningOcrButton: string;
   footerText: string;
 }
 
@@ -119,6 +122,7 @@ const EN_STRINGS: UiStrings = {
   statusLoading: "Opening PDF in local worker…",
   statusCover: "Rendering Page 1 as Kindle cover…",
   statusExtracting: (c, t) => `Extracting page ${c} of ${t}`,
+  statusOcr: (c, t) => `Running High-DPI OCR on page ${c} of ${t}…`,
   statusReady: "Ready for Kindle export",
   bookDetailsHeading: "Book Details",
   noCoverLabel: "No cover",
@@ -133,7 +137,7 @@ const EN_STRINGS: UiStrings = {
   updatesLiveLabel: "Updates preview live",
   toggleHeadersTitle: "Strip headers, footers & page numbers",
   toggleHeadersDesc:
-    "Ignore top/bottom 8% margins, repeated running lines, and standalone page numbers (including ١٢ / صفحة).",
+    "Detect running lines repeating at the same vertical position across 3+ pages and standalone top/bottom page numbers (including ١٢ / صفحة).",
   removedBadge: (n) => `${n} removed`,
   toggleReflowTitle: "Smart paragraph reflow",
   toggleReflowDesc:
@@ -176,7 +180,9 @@ const EN_STRINGS: UiStrings = {
   corruptedReason:
     "This PDF uses non-Unicode or corrupted font encoding (missing ToUnicode CMap). Converting it directly would produce garbled symbols instead of real words.",
   antiHallucinationNote:
-    "Tip: Re-export the source document as a standard Unicode PDF or run OCR (e.g., Arabic + English) before converting.",
+    "Tip: Re-export the source document as a standard Unicode PDF or run High-DPI OCR locally below (2.5× grayscale + adaptive binarization).",
+  runOcrButton: "Run High-DPI OCR (2.5× Arabic + English)",
+  runningOcrButton: "Running OCR…",
   footerText:
     "Built strictly for .pdf (and PDF-only .zip) to .epub 3 conversion · Processed locally with PDF.js & JSZip",
 };
@@ -218,6 +224,7 @@ const AR_STRINGS: UiStrings = {
   statusLoading: "جارٍ فتح ملف PDF محلياً…",
   statusCover: "جارٍ تجهيز الصفحة الأولى كغلاف كيندل…",
   statusExtracting: (c, t) => `جارٍ استخراج الصفحة ${c} من ${t}`,
+  statusOcr: (c, t) => `جارٍ تشغيل OCR عالي الدقة على الصفحة ${c} من ${t}…`,
   statusReady: "جاهز للتصدير إلى كيندل",
   bookDetailsHeading: "بيانات الكتاب",
   noCoverLabel: "بدون غلاف",
@@ -232,7 +239,7 @@ const AR_STRINGS: UiStrings = {
   updatesLiveLabel: "تحديث فوري للمعاينة",
   toggleHeadersTitle: "إزالة الرؤوس والتذييلات وأرقام الصفحات",
   toggleHeadersDesc:
-    "تجاهل الهوامش العلوية والسفلية (٨٪) والسطور المتكررة وأرقام الصفحات المنفردة (مثل ١٢ / صفحة).",
+    "اكتشاف السطور المتكررة في نفس الموضع الرأسي عبر ٣ صفحات أو أكثر وأرقام الصفحات المنفردة أعلى وأسفل الصفحة (مثل ١٢ / صفحة).",
   removedBadge: (n) => `تمت إزالة ${n}`,
   toggleReflowTitle: "إعادة تدفق الفقرات الذكية",
   toggleReflowDesc:
@@ -274,7 +281,9 @@ const AR_STRINGS: UiStrings = {
   corruptedReason:
     "يستخدم هذا الملف ترميز خطوط غير قياسي أو تالف (خريطة ToUnicode مفقودة). تحويله مباشرة سينتج رموزاً مشوّهة بدلاً من كلمات حقيقية.",
   antiHallucinationNote:
-    "نصيحة: أعد تصدير المستند الأصلي كملف PDF بترميز Unicode قياسي أو استخدم أداة OCR تدعم العربية قبل التحويل.",
+    "نصيحة: أعد تصدير المستند بترميز Unicode قياسي أو شغّل التعرف الضوئي عالي الدقة (2.5×) محلياً أدناه.",
+  runOcrButton: "تشغيل OCR عالي الدقة (2.5× عربي + إنجليزي)",
+  runningOcrButton: "جارٍ تشغيل OCR…",
   footerText:
     "مخصص حصرياً لتحويل ‎.pdf‎ (وأرشيف ‎.zip‎ يحتوي على PDF فقط) إلى ‎.epub 3‎ · معالجة محلية عبر PDF.js وJSZip",
 };

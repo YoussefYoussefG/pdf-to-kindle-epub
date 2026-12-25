@@ -203,6 +203,11 @@ export function BatchQueue({
                 ? strings.statusLoading
                 : singleJob.progress.phase === "cover"
                 ? strings.statusCover
+                : singleJob.progress.phase === "ocr"
+                ? strings.statusOcr(
+                    singleJob.progress.currentPage,
+                    singleJob.progress.totalPages
+                  )
                 : strings.statusExtracting(
                     singleJob.progress.currentPage,
                     singleJob.progress.totalPages

@@ -27,6 +27,7 @@ import {
   buildBatchEpubsZip,
   buildKindleEpubBlob,
   extractPdfDocument,
+  extractPdfWithOcr,
   processPdfToChapters,
   readCustomCoverImage,
   sanitizeDownloadFilename,
@@ -74,6 +75,7 @@ export function PdfToEpubApp() {
   const [exportError, setExportError] = useState<string | null>(null);
 
   const [isBuildingSingle, setIsBuildingSingle] = useState(false);
+  const [ocrJobId, setOcrJobId] = useState<string | null>(null);
   const [batchProgress, setBatchProgress] = useState<{
     current: number;
     total: number;
@@ -339,6 +341,66 @@ export function PdfToEpubApp() {
     anchor.click();
     anchor.remove();
     window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+  };
+
+  const handleRunOcr = async (jobId: string) => {
+    const job = jobs.find((j) => j.id === jobId);
+    if (!job || ocrJobId !== null) return;
+
+    setExportError(null);
+    setOcrJobId(jobId);
+    setJobs((prev) =>
+      prev.map((j) =>
+        j.id === jobId
+          ? {
+              ...j,
+              status: "processing",
+              progress: {
+                phase: "ocr",
+                currentPage: 1,
+                totalPages: j.extractedData?.pageCount ?? 1,
+                percent: 4,
+              },
+            }
+          : j
+      )
+    );
+
+    try {
+      const langs = job.language === "ar" ? ["ara", "eng"] : ["eng", "ara"];
+      const ocrData = await extractPdfWithOcr(job.file, langs, (progress) => {
+        setJobs((prev) =>
+          prev.map((j) => (j.id === jobId ? { ...j, progress } : j))
+        );
+      });
+      setJobs((prev) =>
+        prev.map((j) =>
+          j.id === jobId
+            ? {
+                ...j,
+                status: "ready",
+                extractedData: ocrData,
+                language: ocrData.suggestedLanguage,
+                progress: {
+                  phase: "done",
+                  currentPage: ocrData.pageCount,
+                  totalPages: ocrData.pageCount,
+                  percent: 100,
+                },
+              }
+            : j
+        )
+      );
+    } catch (err) {
+      setExportError(
+        err instanceof Error ? err.message : "OCR processing failed."
+      );
+      setJobs((prev) =>
+        prev.map((j) => (j.id === jobId ? { ...j, status: "ready" } : j))
+      );
+    } finally {
+      setOcrJobId(null);
+    }
   };
 
   const handleDownloadJob = async (jobId: string) => {
@@ -894,6 +956,8 @@ export function PdfToEpubApp() {
                       bookLanguage={selectedJob.language}
                       textQuality={selectedJob.extractedData.textQuality}
                       strings={strings}
+                      onRunOcr={() => void handleRunOcr(selectedJob.id)}
+                      isOcrRunning={ocrJobId === selectedJob.id}
                     />
                   </div>
                 </div>

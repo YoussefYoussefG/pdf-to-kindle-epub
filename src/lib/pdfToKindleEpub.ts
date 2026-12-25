@@ -11,9 +11,19 @@ export interface RawTextItem {
   height: number;
   fontSize: number;
   fontName: string;
+  fontFamily?: string;
   isBold: boolean;
+  isItalic?: boolean;
+  isCode?: boolean;
   hasEOL: boolean;
   dir?: "ltr" | "rtl" | "ttb";
+}
+
+export interface InlineSpan {
+  text: string;
+  bold?: boolean;
+  italic?: boolean;
+  code?: boolean;
 }
 
 export interface ExtractedPage {
@@ -52,7 +62,7 @@ export interface ExtractedPdfData {
 }
 
 export interface ExtractionProgress {
-  phase: "loading" | "extracting" | "cover" | "done";
+  phase: "loading" | "extracting" | "cover" | "ocr" | "done";
   currentPage: number;
   totalPages: number;
   percent: number;
@@ -71,12 +81,17 @@ export interface BookMetadata {
   language: string;
 }
 
-export type ContentBlockType = "h1" | "h2" | "p";
-
-export interface ContentBlock {
-  type: ContentBlockType;
+export interface RichTextLine {
   text: string;
+  spans: InlineSpan[];
 }
+
+export type ContentBlock =
+  | { type: "h1" | "h2" | "p"; text: string; spans: InlineSpan[] }
+  | { type: "blockquote"; text: string; paragraphs: RichTextLine[] }
+  | { type: "ul" | "ol"; text: string; items: RichTextLine[] };
+
+export type ContentBlockType = ContentBlock["type"];
 
 export interface Chapter {
   id: string;
@@ -91,6 +106,7 @@ export interface BookStats {
   paragraphCount: number;
   strippedLinesCount: number;
   medianFontSize: number;
+  columnsDetectedPages: number;
 }
 
 export interface ProcessedBook {
@@ -103,7 +119,12 @@ interface VisualLine {
   pageNumber: number;
   pageWidth: number;
   pageHeight: number;
+  columnIndex: number; // 0 = spanning/single, 1 = first reading column, 2 = second reading column
+  columnCount: number;
+  columnLeft: number;
+  columnRight: number;
   text: string;
+  spans: InlineSpan[];
   x: number;
   endX: number;
   y: number;
@@ -111,6 +132,14 @@ interface VisualLine {
   isBold: boolean;
   isRtl: boolean;
   topRatio: number;
+}
+
+interface ColumnGroup {
+  columnIndex: number;
+  columnCount: number;
+  items: RawTextItem[];
+  boundsLeft: number;
+  boundsRight: number;
 }
 
 const ILLEGAL_XML_CHARS = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g;
@@ -123,16 +152,46 @@ const STRAY_BIDI_CONTROLS = /[\u200E\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g;
 const ARABIC_PRESENTATION_FORMS_RE = /[\uFB50-\uFDFF\uFE70-\uFEFF]+/g;
 
 // Core Arabic Unicode characters (excluding diacritics/punctuation for counts)
-const ARABIC_LETTER_RE = /[\u0621-\u064A\u066E-\u06D3\u06FA-\u06FF\u0750-\u077F\u08A0-\u08FF]/g;
-const RTL_CHAR_RE = /[\u0590-\u05FF\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]/g;
+const ARABIC_LETTER_RE =
+  /[\u0621-\u064A\u066E-\u06D3\u06FA-\u06FF\u0750-\u077F\u08A0-\u08FF]/g;
+const RTL_CHAR_RE =
+  /[\u0590-\u05FF\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]/g;
 const LTR_LETTER_RE = /[A-Za-z\u00C0-\u024F\u0370-\u03FF\u0400-\u04FF]/g;
 const PRIVATE_USE_RE = /[\uE000-\uF8FF]/g;
 const REPLACEMENT_CHAR_RE = /\uFFFD/g;
+const ARABIC_MARK_ONLY_RE = /^[\u064B-\u065F\u0670]+$/;
 
 // Common UTF-8 Arabic byte prefixes mis-decoded as Latin-1 (e.g., "Ø§Ù„")
 const ARABIC_MOJIBAKE_RE = /(?:[\u00D8\u00D9][\u0080-\u00BF]){2,}/;
 
-const RTL_LANG_PREFIXES = ["ar", "fa", "ur", "he", "ps", "sd", "ug", "yi", "ckb"];
+const RTL_LANG_PREFIXES = [
+  "ar",
+  "fa",
+  "ur",
+  "he",
+  "ps",
+  "sd",
+  "ug",
+  "yi",
+  "ckb",
+];
+
+// Matches embedded LTR runs (URLs, emails, Latin words/phrases, or ASCII numbers) inside RTL text.
+const EMBEDDED_LTR_RE =
+  /(?:https?:\/\/[^\s<>()]+|www\.[^\s<>()]+|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|[A-Za-z][A-Za-z0-9._+#/'’:-]*(?:\s+[A-Za-z0-9][A-Za-z0-9._+#/'’:-]*)*|[0-9]+(?:[.,:/-][0-9]+)*%?)/g;
+
+const BOLD_FONT_RE = /bold|black|heavy|semibold|demibold|extrabold|medi/i;
+const ITALIC_FONT_RE = /italic|oblique|\bslant\b|(?:^|[-_\s,])ital(?:$|[-_\s,])/i;
+const CODE_FONT_RE =
+  /mono|courier|consolas|menlo|monaco|fira\s*code|jetbrains|source\s*code|inconsolata|lucida\s*console|dejavu\s*sans\s*mono/i;
+
+const CHAPTER_KEYWORD_RE =
+  /^(chapter|part|book|prologue|epilogue|introduction|preface|foreword|afterword|appendix|section|الفصل|فصل|الباب|باب|الجزء|جزء|القسم|قسم|المقدمة|مقدمة|الخاتمة|خاتمة|تمهيد|ملحق|المبحث|مبحث)\b/i;
+
+const BULLET_MARKER_RE = /^([•●◦▪▸‣⁃\-–—*])\s+/;
+const NUMBERED_MARKER_RE = /^(\d{1,3}|[\u0660-\u0669]{1,3})[.)]\s+/;
+
+const TERMINAL_PUNCT_RE = /[.!?…؟"”'’)»]$/;
 
 export function isRtlLanguage(language: string): boolean {
   const normalized = (language || "").trim().toLowerCase();
@@ -142,8 +201,216 @@ export function isRtlLanguage(language: string): boolean {
 }
 
 /**
+ * Infers inline style flags from pdfjs font metadata, style entry, and fontName.
+ */
+export function inferFontStyles(
+  fontName: string,
+  styleFontFamily?: string,
+  commonObj?: Record<string, unknown> | null
+): { bold: boolean; italic: boolean; code: boolean; fontFamily: string } {
+  const objName =
+    commonObj && typeof commonObj.name === "string" ? commonObj.name : "";
+  const objCss =
+    commonObj &&
+    typeof commonObj.cssFontInfo === "object" &&
+    commonObj.cssFontInfo !== null
+      ? String((commonObj.cssFontInfo as Record<string, unknown>).fontFamily || "")
+      : "";
+  const combined = `${fontName} ${styleFontFamily || ""} ${objName} ${objCss}`;
+
+  const bold =
+    Boolean(commonObj?.bold) ||
+    Boolean(commonObj?.black) ||
+    BOLD_FONT_RE.test(combined);
+  const italic = Boolean(commonObj?.italic) || ITALIC_FONT_RE.test(combined);
+  const code =
+    Boolean(commonObj?.isMonospace) || CODE_FONT_RE.test(combined);
+
+  return {
+    bold,
+    italic,
+    code,
+    fontFamily: styleFontFamily || objName || objCss || "",
+  };
+}
+
+function sameSpanStyle(a: InlineSpan, b: InlineSpan): boolean {
+  return (
+    Boolean(a.bold) === Boolean(b.bold) &&
+    Boolean(a.italic) === Boolean(b.italic) &&
+    Boolean(a.code) === Boolean(b.code)
+  );
+}
+
+/**
+ * Merges adjacent spans with identical formatting, including bridging pure-whitespace
+ * spans between two identically formatted spans (avoids "<em>word1</em> <em>word2</em>").
+ */
+export function mergeAdjacentSpans(spans: InlineSpan[]): InlineSpan[] {
+  const filtered = spans
+    .map((s) => ({
+      text: s.text,
+      bold: Boolean(s.bold),
+      italic: Boolean(s.italic),
+      code: Boolean(s.code),
+    }))
+    .filter((s) => s.text.length > 0);
+
+  if (filtered.length === 0) return [];
+
+  // Bridge whitespace-only spans sitting between two identically styled spans.
+  for (let i = 1; i < filtered.length - 1; i += 1) {
+    if (
+      filtered[i].text.trim().length === 0 &&
+      sameSpanStyle(filtered[i - 1], filtered[i + 1])
+    ) {
+      filtered[i].bold = filtered[i - 1].bold;
+      filtered[i].italic = filtered[i - 1].italic;
+      filtered[i].code = filtered[i - 1].code;
+    }
+  }
+
+  const merged: InlineSpan[] = [];
+  for (const span of filtered) {
+    const prev = merged[merged.length - 1];
+    if (prev && sameSpanStyle(prev, span)) {
+      prev.text += span.text;
+    } else {
+      merged.push({ ...span });
+    }
+  }
+
+  // Collapse internal runs of multiple spaces and trim outer whitespace on first/last span.
+  for (const span of merged) {
+    span.text = span.text.replace(/[ \t\r\n]+/g, " ");
+  }
+  while (merged.length > 0 && merged[0].text.trim().length === 0) {
+    merged.shift();
+  }
+  if (merged.length > 0) {
+    merged[0].text = merged[0].text.trimStart();
+  }
+  while (merged.length > 0 && merged[merged.length - 1].text.trim().length === 0) {
+    merged.pop();
+  }
+  if (merged.length > 0) {
+    merged[merged.length - 1].text = merged[merged.length - 1].text.trimEnd();
+  }
+
+  return merged.filter((s) => s.text.length > 0);
+}
+
+/**
+ * Splits RTL text into segments, marking embedded English words, numbers, emails,
+ * and URLs with isLtr=true so they can be wrapped in <bdi dir="ltr">...</bdi>.
+ */
+export function wrapArabicBidiSegments(
+  text: string
+): Array<{ text: string; isLtr: boolean }> {
+  if (!text) return [];
+  const segments: Array<{ text: string; isLtr: boolean }> = [];
+  let lastIdx = 0;
+
+  EMBEDDED_LTR_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = EMBEDDED_LTR_RE.exec(text)) !== null) {
+    let matched = match[0];
+    const start = match.index;
+
+    // Exclude trailing sentence punctuation from the isolated LTR span so it stays RTL.
+    let trailing = "";
+    while (matched.length > 1 && /[.,:;!?)']$/.test(matched)) {
+      if (
+        matched.endsWith(".") &&
+        /^[A-Za-z0-9-]+\.[A-Za-z]{2,}$/.test(matched)
+      ) {
+        break;
+      }
+      trailing = matched.slice(-1) + trailing;
+      matched = matched.slice(0, -1);
+    }
+
+    if (start > lastIdx) {
+      segments.push({ text: text.slice(lastIdx, start), isLtr: false });
+    }
+    if (matched) {
+      segments.push({ text: matched, isLtr: true });
+    }
+    if (trailing) {
+      segments.push({ text: trailing, isLtr: false });
+    }
+    lastIdx = start + match[0].length;
+  }
+
+  if (lastIdx < text.length) {
+    segments.push({ text: text.slice(lastIdx), isLtr: false });
+  }
+
+  return segments;
+}
+
+/**
+ * Renders merged InlineSpans to strictly XML-escaped XHTML with optional
+ * <bdi dir="ltr"> isolation for embedded LTR segments inside RTL content.
+ */
+export function renderSpansToXhtml(
+  spans: InlineSpan[],
+  isRtl: boolean,
+  options?: { omitBold?: boolean }
+): string {
+  const merged = mergeAdjacentSpans(spans);
+  const omitBold = Boolean(options?.omitBold);
+
+  return merged
+    .map((span) => {
+      let inner = "";
+      if (isRtl) {
+        inner = wrapArabicBidiSegments(span.text)
+          .map((seg) =>
+            seg.isLtr
+              ? `<bdi dir="ltr">${escapeXml(seg.text)}</bdi>`
+              : escapeXml(seg.text)
+          )
+          .join("");
+      } else {
+        inner = escapeXml(span.text);
+      }
+
+      if (span.code) inner = `<code>${inner}</code>`;
+      if (span.italic) inner = `<em>${inner}</em>`;
+      if (span.bold && !omitBold) inner = `<strong>${inner}</strong>`;
+      return inner;
+    })
+    .join("");
+}
+
+/**
+ * Strips a leading list marker prefix from the first span of a line while preserving
+ * all remaining inline styling.
+ */
+function stripLeadingMarkerFromSpans(
+  spans: InlineSpan[],
+  markerLength: number
+): InlineSpan[] {
+  let remaining = markerLength;
+  const out: InlineSpan[] = [];
+  for (const span of spans) {
+    if (remaining <= 0) {
+      out.push({ ...span });
+      continue;
+    }
+    if (span.text.length <= remaining) {
+      remaining -= span.text.length;
+      continue;
+    }
+    out.push({ ...span, text: span.text.slice(remaining) });
+    remaining = 0;
+  }
+  return mergeAdjacentSpans(out);
+}
+
+/**
  * Attempts deterministic repair of UTF-8-as-Latin-1 Arabic mojibake (never guesses text).
- * Returns original text unchanged if bytes are not strictly valid UTF-8 yielding Arabic.
  */
 function repairStrictArabicMojibake(text: string): string {
   if (!ARABIC_MOJIBAKE_RE.test(text)) return text;
@@ -211,7 +478,9 @@ export function formatFileSize(bytes: number): string {
     value /= 1024;
     unitIdx += 1;
   }
-  return unitIdx === 0 ? `${Math.round(value)} B` : `${value.toFixed(1)} ${units[unitIdx]}`;
+  return unitIdx === 0
+    ? `${Math.round(value)} B`
+    : `${value.toFixed(1)} ${units[unitIdx]}`;
 }
 
 export function sanitizeDownloadFilename(title: string): string {
@@ -240,10 +509,6 @@ function normalizeWhitespace(text: string): string {
     .replace(/\u00A0/g, " ")
     .replace(/[ \t\r\n]+/g, " ")
     .trim();
-}
-
-function isLikelyBoldFont(fontName: string): boolean {
-  return /bold|black|heavy|semibold|demibold|extrabold|medi/i.test(fontName);
 }
 
 function countMatches(text: string, re: RegExp): number {
@@ -356,7 +621,9 @@ function detectLanguageAndDirection(pages: ExtractedPage[]): {
   return { language: "en", direction: "ltr" };
 }
 
-function weightedMedian(samples: Array<{ value: number; weight: number }>): number {
+function weightedMedian(
+  samples: Array<{ value: number; weight: number }>
+): number {
   if (samples.length === 0) return 12;
   const sorted = [...samples]
     .filter((s) => Number.isFinite(s.value) && s.value > 0 && s.weight > 0)
@@ -375,23 +642,34 @@ function weightedMedian(samples: Array<{ value: number; weight: number }>): numb
 }
 
 function simpleMedian(values: number[], fallback: number): number {
-  const valid = values.filter((v) => Number.isFinite(v) && v > 0).sort((a, b) => a - b);
+  const valid = values
+    .filter((v) => Number.isFinite(v) && v > 0)
+    .sort((a, b) => a - b);
   if (valid.length === 0) return fallback;
   const mid = Math.floor(valid.length / 2);
-  return valid.length % 2 === 0 ? (valid[mid - 1] + valid[mid]) / 2 : valid[mid];
+  return valid.length % 2 === 0
+    ? (valid[mid - 1] + valid[mid]) / 2
+    : valid[mid];
 }
 
 function percentile(values: number[], p: number, fallback: number): number {
   const valid = values.filter((v) => Number.isFinite(v)).sort((a, b) => a - b);
   if (valid.length === 0) return fallback;
-  const idx = Math.min(valid.length - 1, Math.max(0, Math.floor((valid.length - 1) * p)));
+  const idx = Math.min(
+    valid.length - 1,
+    Math.max(0, Math.floor((valid.length - 1) * p))
+  );
   return valid[idx];
+}
+
+function getItemWidth(item: RawTextItem, text: string): number {
+  const size = item.fontSize > 0 ? item.fontSize : 12;
+  return item.width > 0 ? item.width : text.length * size * 0.5;
 }
 
 function classifyItemDirection(item: RawTextItem): "rtl" | "ltr" | "neutral" {
   const normalized = normalizeArabicText(item.str);
-  // Arabic combining diacritics (tashkeel) are always RTL.
-  if (/^[\u064B-\u065F\u0670]+$/.test(normalized.trim())) return "rtl";
+  if (ARABIC_MARK_ONLY_RE.test(normalized.trim())) return "rtl";
   const rtlChars = countMatches(normalized, RTL_CHAR_RE);
   const ltrChars = countMatches(normalized, LTR_LETTER_RE);
   const hasDigits = /[0-9\u0660-\u0669]/.test(normalized);
@@ -405,20 +683,17 @@ function classifyItemDirection(item: RawTextItem): "rtl" | "ltr" | "neutral" {
   return "neutral";
 }
 
-function getItemWidth(item: RawTextItem, text: string): number {
-  const size = item.fontSize > 0 ? item.fontSize : 12;
-  return item.width > 0 ? item.width : text.length * size * 0.5;
-}
-
 /**
- * Joins items inside a single directional run, computing horizontal gap in reading order.
+ * Joins items inside a single directional run while preserving inline styles
+ * (bold, italic, code) and computing horizontal gap in reading order.
  */
-function joinRunItems(
+function joinRunItemsToSpans(
   items: RawTextItem[],
   runDir: "rtl" | "ltr"
-): string {
+): InlineSpan[] {
   const ordered = runDir === "rtl" ? [...items].reverse() : items;
-  let out = "";
+  const spans: InlineSpan[] = [];
+  let accumText = "";
   let prevEdge: number | null = null;
 
   for (const item of ordered) {
@@ -430,40 +705,55 @@ function joinRunItems(
     const width = getItemWidth(item, trimmed);
 
     if (prevEdge !== null) {
-      const gap = runDir === "rtl" ? prevEdge - (item.x + width) : item.x - prevEdge;
+      const gap =
+        runDir === "rtl" ? prevEdge - (item.x + width) : item.x - prevEdge;
       const alreadySpaced =
-        /\s$/.test(out) ||
+        /\s$/.test(accumText) ||
         /^\s/.test(raw) ||
-        /[\u064B-\u065F\u0670]$/.test(out);
+        /[\u064B-\u065F\u0670]$/.test(accumText);
       if (!alreadySpaced && gap > size * 0.16) {
-        out += " ";
+        spans.push({
+          text: " ",
+          bold: false,
+          italic: false,
+          code: false,
+        });
+        accumText += " ";
       }
     }
 
-    out += trimmed;
-    prevEdge = runDir === "rtl" ? item.x : Math.max(prevEdge ?? item.x, item.x + width);
+    spans.push({
+      text: trimmed,
+      bold: Boolean(item.isBold),
+      italic: Boolean(item.isItalic),
+      code: Boolean(item.isCode),
+    });
+    accumText += trimmed;
+    prevEdge =
+      runDir === "rtl"
+        ? item.x
+        : Math.max(prevEdge ?? item.x, item.x + width);
   }
 
-  return out;
+  return spans;
 }
 
 /**
- * Reconstructs a visual line with run-aware BiDi ordering so Arabic lines read
- * right-to-left while preserving embedded LTR segments (English terms & numbers).
+ * Reconstructs a visual line with run-aware BiDi ordering and merged inline spans.
  */
-function reconstructLineText(rowItems: RawTextItem[]): {
+function reconstructLine(rowItems: RawTextItem[]): {
   text: string;
+  spans: InlineSpan[];
   isRtl: boolean;
   minX: number;
   maxEndX: number;
 } {
-  // Always start sorted spatially left-to-right.
   const sortedByX = [...rowItems].sort((a, b) => a.x - b.x);
 
   // Move zero-width Arabic combining marks (tashkeel) immediately BEFORE their host base
   // glyph in spatial LTR order so reversing for RTL emits base+mark (e.g. "ض" + "ً" = "ضًا").
   const isArabicMark = (it: RawTextItem) =>
-    /^[\u064B-\u065F\u0670]+$/.test(normalizeArabicText(it.str).trim());
+    ARABIC_MARK_ONLY_RE.test(normalizeArabicText(it.str).trim());
   const baseItems = sortedByX.filter((it) => !isArabicMark(it));
   const markItems = sortedByX.filter((it) => isArabicMark(it));
   const spatial = [...baseItems];
@@ -506,8 +796,9 @@ function reconstructLineText(rowItems: RawTextItem[]): {
       : false;
 
   if (!lineIsRtl) {
-    const text = normalizeWhitespace(joinRunItems(spatial, "ltr"));
-    return { text, isRtl: false, minX, maxEndX };
+    const merged = mergeAdjacentSpans(joinRunItemsToSpans(spatial, "ltr"));
+    const text = normalizeWhitespace(merged.map((s) => s.text).join(""));
+    return { text, spans: merged, isRtl: false, minX, maxEndX };
   }
 
   // First pass: classify each item individually.
@@ -516,7 +807,7 @@ function reconstructLineText(rowItems: RawTextItem[]): {
   );
 
   // Second pass: resolve neutral items (e.g. ".", "-", "/", ":") between two LTR items
-  // as LTR so tokens like "Next.js 2026" or "user@example.com" stay intact in RTL lines.
+  // as LTR so tokens like "Next.js 2026" stay intact inside RTL lines.
   const resolvedDirs: Array<"rtl" | "ltr"> = baseDirs.map((d, idx) => {
     if (d !== "neutral") return d;
 
@@ -536,13 +827,9 @@ function reconstructLineText(rowItems: RawTextItem[]): {
       }
     }
 
-    if (prevDir === "ltr" && nextDir === "ltr") {
-      return "ltr";
-    }
-    return "rtl";
+    return prevDir === "ltr" && nextDir === "ltr" ? "ltr" : "rtl";
   });
 
-  // Group spatially-ordered items into contiguous directional runs.
   const runs: Array<{ dir: "rtl" | "ltr"; items: RawTextItem[] }> = [];
   for (let i = 0; i < spatial.length; i += 1) {
     const item = spatial[i];
@@ -555,25 +842,254 @@ function reconstructLineText(rowItems: RawTextItem[]): {
     }
   }
 
-  // For RTL lines, reading order iterates runs from rightmost to leftmost.
-  const parts: string[] = [];
+  const allSpans: InlineSpan[] = [];
   for (let i = runs.length - 1; i >= 0; i -= 1) {
-    const run = runs[i];
-    const part = joinRunItems(run.items, run.dir).trim();
-    if (part) parts.push(part);
+    const runSpans = joinRunItemsToSpans(runs[i].items, runs[i].dir);
+    if (runSpans.length === 0) continue;
+    if (allSpans.length > 0) {
+      allSpans.push({ text: " ", bold: false, italic: false, code: false });
+    }
+    allSpans.push(...runSpans);
   }
 
-  const text = normalizeWhitespace(parts.join(" "));
-  return { text, isRtl: true, minX, maxEndX };
+  const merged = mergeAdjacentSpans(allSpans);
+  const text = normalizeWhitespace(merged.map((s) => s.text).join(""));
+  return { text, spans: merged, isRtl: true, minX, maxEndX };
 }
 
-function groupPageItemsIntoLines(page: ExtractedPage): VisualLine[] {
+/**
+ * Splits a page into ordered column/single-column groups when an x-coordinate
+ * occupancy histogram reveals a consistent vertical whitespace gutter near the
+ * center of the page. Handles both full-page 2-column layouts and mixed
+ * single-column + 2-column regions, reversing column order for RTL Arabic pages.
+ */
+export function splitPageIntoColumns(
+  page: ExtractedPage,
+  pageIsRtl: boolean
+): ColumnGroup[] {
   const usable = page.items.filter(
-    (item) => normalizeArabicText(item.str).replace(/\u00A0/g, " ").trim().length > 0
+    (it) => normalizeArabicText(it.str).replace(/\u00A0/g, " ").trim().length > 0
   );
   if (usable.length === 0) return [];
 
-  // Sort roughly top-to-bottom (PDF y increases upward), then left-to-right.
+  const pageWidth = page.width > 0 ? page.width : 612;
+  const bodySize = weightedMedian(
+    usable.map((it) => ({
+      value: it.fontSize || 12,
+      weight: Math.max(1, it.str.length),
+    }))
+  );
+
+  const singleGroup = (items: RawTextItem[]): ColumnGroup => ({
+    columnIndex: 0,
+    columnCount: 1,
+    items,
+    boundsLeft: Math.min(...items.map((it) => it.x)),
+    boundsRight: Math.max(
+      ...items.map((it) => it.x + getItemWidth(it, it.str.trim()))
+    ),
+  });
+
+  if (usable.length < 8) {
+    return [singleGroup(usable)];
+  }
+
+  // Group items into approximate horizontal rows to identify candidate two-column rows
+  // (rows that have text on BOTH sides of the center with a clear whitespace gap).
+  const rowMap = new Map<number, RawTextItem[]>();
+  for (const it of usable) {
+    const key = Math.round(it.y / Math.max(4, bodySize * 0.5));
+    let bucket = rowMap.get(key);
+    if (!bucket) {
+      bucket = [];
+      rowMap.set(key, bucket);
+    }
+    bucket.push(it);
+  }
+
+  const centerLow = pageWidth * 0.32;
+  const centerHigh = pageWidth * 0.68;
+  const minGutterWidth = Math.max(12, bodySize * 1.0);
+  const candidateRows: RawTextItem[][] = [];
+
+  for (const rowItems of rowMap.values()) {
+    const sorted = [...rowItems].sort((a, b) => a.x - b.x);
+    let hasWideGapInCenter = false;
+
+    for (let i = 1; i < sorted.length; i += 1) {
+      const prev = sorted[i - 1];
+      const curr = sorted[i];
+      const prevEnd = prev.x + getItemWidth(prev, prev.str.trim());
+      const gap = curr.x - prevEnd;
+      const mid = (prevEnd + curr.x) / 2;
+      if (gap >= minGutterWidth && mid >= centerLow && mid <= centerHigh) {
+        hasWideGapInCenter = true;
+        break;
+      }
+    }
+
+    if (hasWideGapInCenter) {
+      candidateRows.push(rowItems);
+    }
+  }
+
+  if (candidateRows.length < 2) {
+    return [singleGroup(usable)];
+  }
+
+  // Build 2pt-bin x-coordinate occupancy histogram from candidate two-column rows ONLY
+  // so single-column intro/title paragraphs do not mask the column gutter.
+  const binSize = 2;
+  const numBins = Math.ceil(pageWidth / binSize);
+  const histogram = new Uint16Array(numBins);
+
+  for (const rowItems of candidateRows) {
+    for (const it of rowItems) {
+      const w = getItemWidth(it, it.str.trim());
+      if (w >= pageWidth * 0.48) continue;
+      const startX = Math.max(0, it.x);
+      const endX = Math.min(pageWidth, it.x + w);
+      const startBin = Math.floor(startX / binSize);
+      const endBin = Math.min(numBins - 1, Math.floor(endX / binSize));
+      for (let b = startBin; b <= endBin; b += 1) {
+        histogram[b] += 1;
+      }
+    }
+  }
+
+  const searchStart = Math.floor((pageWidth * 0.35) / binSize);
+  const searchEnd = Math.min(
+    numBins - 1,
+    Math.ceil((pageWidth * 0.65) / binSize)
+  );
+  let bestStart = -1;
+  let bestEnd = -1;
+  let runStart = -1;
+
+  for (let b = searchStart; b <= searchEnd; b += 1) {
+    if (histogram[b] === 0) {
+      if (runStart === -1) runStart = b;
+      if (b - runStart > bestEnd - bestStart) {
+        bestStart = runStart;
+        bestEnd = b;
+      }
+    } else {
+      runStart = -1;
+    }
+  }
+
+  const gutterWidth = bestStart >= 0 ? (bestEnd - bestStart + 1) * binSize : 0;
+  if (bestStart === -1 || gutterWidth < minGutterWidth) {
+    return [singleGroup(usable)];
+  }
+
+  const gutterCenter = ((bestStart + bestEnd + 1) / 2) * binSize;
+
+  // Determine the vertical range spanned by the two-column rows (those that stay empty
+  // inside the detected gutter AND have items on both sides).
+  const isTwoColRow = (rowItems: RawTextItem[]): boolean => {
+    let hasLeft = false;
+    let hasRight = false;
+    for (const it of rowItems) {
+      const startX = it.x;
+      const endX = it.x + getItemWidth(it, it.str.trim());
+      if (startX < gutterCenter - 4 && endX > gutterCenter + 4) {
+        return false;
+      }
+      if (endX <= gutterCenter + 4) hasLeft = true;
+      else hasRight = true;
+    }
+    return hasLeft && hasRight;
+  };
+
+  const trueTwoColRows = candidateRows.filter(isTwoColRow);
+  if (trueTwoColRows.length < 2) {
+    return [singleGroup(usable)];
+  }
+
+  const twoColItemsFlat = trueTwoColRows.flat();
+  const bandTopY = Math.max(...twoColItemsFlat.map((it) => it.y));
+  const bandBottomY = Math.min(...twoColItemsFlat.map((it) => it.y));
+  const bandTol = Math.max(4, bodySize * 0.6);
+
+  const topItems: RawTextItem[] = [];
+  const bottomItems: RawTextItem[] = [];
+  const leftItems: RawTextItem[] = [];
+  const rightItems: RawTextItem[] = [];
+
+  for (const it of usable) {
+    const startX = it.x;
+    const endX = it.x + getItemWidth(it, it.str.trim());
+
+    if (it.y > bandTopY + bandTol) {
+      topItems.push(it);
+      continue;
+    }
+    if (it.y < bandBottomY - bandTol) {
+      bottomItems.push(it);
+      continue;
+    }
+
+    if (startX < gutterCenter - 4 && endX > gutterCenter + 4) {
+      // Spanning element inside band: assign above/below based on vertical midpoint.
+      if (it.y >= (bandTopY + bandBottomY) / 2) {
+        topItems.push(it);
+      } else {
+        bottomItems.push(it);
+      }
+    } else if (endX <= gutterCenter + 4) {
+      leftItems.push(it);
+    } else {
+      rightItems.push(it);
+    }
+  }
+
+  if (leftItems.length < 3 || rightItems.length < 3) {
+    return [singleGroup(usable)];
+  }
+
+  const groups: ColumnGroup[] = [];
+  if (topItems.length > 0) groups.push(singleGroup(topItems));
+
+  // Reading order: Left -> Right for LTR; Right -> Left for RTL Arabic pages.
+  const firstCol = pageIsRtl ? rightItems : leftItems;
+  const secondCol = pageIsRtl ? leftItems : rightItems;
+
+  groups.push({
+    columnIndex: 1,
+    columnCount: 2,
+    items: firstCol,
+    boundsLeft: Math.min(...firstCol.map((it) => it.x)),
+    boundsRight: Math.max(
+      ...firstCol.map((it) => it.x + getItemWidth(it, it.str.trim()))
+    ),
+  });
+
+  groups.push({
+    columnIndex: 2,
+    columnCount: 2,
+    items: secondCol,
+    boundsLeft: Math.min(...secondCol.map((it) => it.x)),
+    boundsRight: Math.max(
+      ...secondCol.map((it) => it.x + getItemWidth(it, it.str.trim()))
+    ),
+  });
+
+  if (bottomItems.length > 0) groups.push(singleGroup(bottomItems));
+
+  return groups;
+}
+
+function groupItemsIntoVisualLines(
+  page: ExtractedPage,
+  column: ColumnGroup
+): VisualLine[] {
+  const usable = column.items.filter(
+    (item) =>
+      normalizeArabicText(item.str).replace(/\u00A0/g, " ").trim().length > 0
+  );
+  if (usable.length === 0) return [];
+
   const sorted = [...usable].sort((a, b) => {
     const tol = Math.max(2, Math.min(a.fontSize, b.fontSize) * 0.45);
     if (Math.abs(a.y - b.y) > tol) return b.y - a.y;
@@ -621,7 +1137,7 @@ function groupPageItemsIntoLines(page: ExtractedPage): VisualLine[] {
 
   const lines: VisualLine[] = [];
   for (const row of rows) {
-    const { text, isRtl, minX, maxEndX } = reconstructLineText(row.items);
+    const { text, spans, isRtl, minX, maxEndX } = reconstructLine(row.items);
     if (!text) continue;
 
     let weightedBold = 0;
@@ -645,7 +1161,12 @@ function groupPageItemsIntoLines(page: ExtractedPage): VisualLine[] {
       pageNumber: page.pageNumber,
       pageWidth: page.width,
       pageHeight: page.height,
+      columnIndex: column.columnIndex,
+      columnCount: column.columnCount,
+      columnLeft: column.boundsLeft,
+      columnRight: column.boundsRight,
       text,
+      spans,
       x: minX,
       endX: maxEndX,
       y: row.avgY,
@@ -669,14 +1190,10 @@ function isStandalonePageNumber(line: VisualLine): boolean {
   const t = toAsciiDigits(line.text).trim();
   if (/^[-–—·•\s]*\d{1,5}[-–—·•\s]*$/.test(t)) return true;
   if (/^page\s+\d{1,5}(\s*(of|\/)\s*\d{1,5})?$/i.test(t)) return true;
-  if (/^(?:صفحة|ص|صفحه)\s*\d{1,5}(\s*(?:من|\/)\s*\d{1,5})?$/i.test(t)) return true;
-  if (/^\d{1,4}\s*\/\s*\d{1,4}$/.test(t)) return true;
-  if (
-    (line.topRatio < 0.14 || line.topRatio > 0.86) &&
-    /^[-–—\s]*[ivxlcdm]{1,6}[-–—\s]*$/i.test(t)
-  ) {
+  if (/^(?:صفحة|ص|صفحه)\s*\d{1,5}(\s*(?:من|\/)\s*\d{1,5})?$/i.test(t))
     return true;
-  }
+  if (/^\d{1,4}\s*\/\s*\d{1,4}$/.test(t)) return true;
+  if (/^[-–—\s]*[ivxlcdm]{1,6}[-–—\s]*$/i.test(t)) return true;
   return false;
 }
 
@@ -688,53 +1205,55 @@ function normalizeHeaderFooterKey(text: string): string {
     .trim();
 }
 
-function isHeaderOrFooterCandidate(line: VisualLine): boolean {
-  return line.topRatio < 0.12 || line.topRatio > 0.88;
-}
+/**
+ * First-pass cross-page header & footer detector (replaces hardcoded 8% margin clipping).
+ * Groups lines by rounded y-coordinate + digit-normalized text across all pages.
+ * Strips lines repeating at the same rounded y on 3+ pages, plus standalone page
+ * numbers at the top or bottom of a page.
+ */
+function stripRepeatingHeadersAndFooters(allPageLines: VisualLine[][]): {
+  filteredPages: VisualLine[][];
+  strippedCount: number;
+} {
+  const signaturePages = new Map<string, Set<number>>();
 
-function stripHeadersFootersAndPageNumbers(
-  allPageLines: VisualLine[][],
-  pageCount: number
-): { filteredPages: VisualLine[][]; strippedCount: number } {
-  const repeatedKeyPages = new Map<string, Set<number>>();
-  if (pageCount >= 4) {
-    for (const pageLines of allPageLines) {
-      for (const line of pageLines) {
-        if (!isHeaderOrFooterCandidate(line)) continue;
-        const key = normalizeHeaderFooterKey(line.text);
-        if (!key || key.length > 100) continue;
-        let pages = repeatedKeyPages.get(key);
-        if (!pages) {
-          pages = new Set<number>();
-          repeatedKeyPages.set(key, pages);
-        }
-        pages.add(line.pageNumber);
+  for (const pageLines of allPageLines) {
+    for (const line of pageLines) {
+      const normalized = normalizeHeaderFooterKey(line.text);
+      if (!normalized || normalized.length > 120) continue;
+      const roundedY = Math.round(line.y / 6) * 6;
+      const sig = `${roundedY}|${normalized}`;
+      let pages = signaturePages.get(sig);
+      if (!pages) {
+        pages = new Set<number>();
+        signaturePages.set(sig, pages);
       }
+      pages.add(line.pageNumber);
     }
   }
 
-  const repeatThreshold = Math.max(3, Math.ceil(pageCount * 0.4));
   let strippedCount = 0;
 
   const filteredPages = allPageLines.map((pageLines) =>
     pageLines.filter((line) => {
-      if (line.topRatio < 0.08 || line.topRatio > 0.92) {
+      const normalized = normalizeHeaderFooterKey(line.text);
+      const roundedY = Math.round(line.y / 6) * 6;
+      const sig = `${roundedY}|${normalized}`;
+      const pageHits = signaturePages.get(sig)?.size ?? 0;
+
+      // Cross-page running header/footer: identical normalized text at same rounded y on >= 3 pages.
+      if (normalized.length > 0 && normalized.length <= 120 && pageHits >= 3) {
         strippedCount += 1;
         return false;
       }
 
-      if (isStandalonePageNumber(line)) {
+      // Standalone page number at top or bottom of the page.
+      if (
+        (line.topRatio < 0.16 || line.topRatio > 0.84) &&
+        isStandalonePageNumber(line)
+      ) {
         strippedCount += 1;
         return false;
-      }
-
-      if (pageCount >= 4 && isHeaderOrFooterCandidate(line)) {
-        const key = normalizeHeaderFooterKey(line.text);
-        const occurrences = repeatedKeyPages.get(key)?.size ?? 0;
-        if (occurrences >= repeatThreshold) {
-          strippedCount += 1;
-          return false;
-        }
       }
 
       return true;
@@ -744,13 +1263,6 @@ function stripHeadersFootersAndPageNumbers(
   return { filteredPages, strippedCount };
 }
 
-const CHAPTER_KEYWORD_RE =
-  /^(chapter|part|book|prologue|epilogue|introduction|preface|foreword|afterword|appendix|section|الفصل|فصل|الباب|باب|الجزء|جزء|القسم|قسم|المقدمة|مقدمة|الخاتمة|خاتمة|تمهيد|ملحق|المبحث|مبحث)\b/i;
-
-const LIST_START_RE = /^([•●◦▪▸\-–—*]|\d{1,3}[.)]|[\u0660-\u0669]{1,3}[.)]|[a-zA-Z][.)])\s+/;
-
-const TERMINAL_PUNCT_RE = /[.!?…؟؛"”'’)»]$/;
-
 function classifyHeading(
   line: VisualLine,
   medianFontSize: number
@@ -758,6 +1270,7 @@ function classifyHeading(
   const text = line.text.trim();
   if (text.length < 2 || text.length > 160) return null;
   if (/[,;،؛]$/.test(text)) return null;
+  if (BULLET_MARKER_RE.test(text) || NUMBERED_MARKER_RE.test(text)) return null;
 
   const ratio = line.fontSize / medianFontSize;
 
@@ -785,19 +1298,57 @@ function classifyHeading(
   return null;
 }
 
-function appendLineText(existing: string, nextLine: string): string {
-  const cleanExisting = existing.replace(/\u00AD/g, "");
-  const cleanNext = nextLine.replace(/\u00AD/g, "").trim();
-  if (!cleanExisting) return cleanNext;
-  if (!cleanNext) return cleanExisting;
+function detectListMarker(
+  text: string
+): { listType: "ul" | "ol"; markerLength: number } | null {
+  const bulletMatch = text.match(BULLET_MARKER_RE);
+  if (bulletMatch) {
+    return { listType: "ul", markerLength: bulletMatch[0].length };
+  }
+  const numMatch = text.match(NUMBERED_MARKER_RE);
+  if (numMatch) {
+    return { listType: "ol", markerLength: numMatch[0].length };
+  }
+  return null;
+}
 
-  // De-hyphenate Latin mid-word line wraps only: "exam-" + "ple" -> "example"
-  // Never de-hyphenate Arabic words.
-  if (/[A-Za-z]{2,}-$/.test(cleanExisting) && /^[a-z]/.test(cleanNext)) {
-    return `${cleanExisting.slice(0, -1)}${cleanNext}`;
+/**
+ * Joins two lines' spans cleanly, de-hyphenating Latin mid-word wraps only
+ * ("exam-" + "ple" -> "example") while keeping inline formatting intact.
+ */
+function appendSpans(existing: InlineSpan[], next: InlineSpan[]): InlineSpan[] {
+  const cleanExisting = existing.map((s) => ({
+    ...s,
+    text: s.text.replace(/\u00AD/g, ""),
+  }));
+  const cleanNext = next.map((s) => ({
+    ...s,
+    text: s.text.replace(/\u00AD/g, ""),
+  }));
+
+  if (cleanExisting.length === 0) return mergeAdjacentSpans(cleanNext);
+  if (cleanNext.length === 0) return mergeAdjacentSpans(cleanExisting);
+
+  const lastSpan = cleanExisting[cleanExisting.length - 1];
+  const firstNext = cleanNext[0];
+
+  if (
+    /[A-Za-z]{2,}-$/.test(lastSpan.text) &&
+    /^[a-z]/.test(firstNext.text.trimStart())
+  ) {
+    lastSpan.text = lastSpan.text.slice(0, -1);
+    return mergeAdjacentSpans([...cleanExisting, ...cleanNext]);
   }
 
-  return `${cleanExisting} ${cleanNext}`;
+  return mergeAdjacentSpans([
+    ...cleanExisting,
+    { text: " ", bold: false, italic: false, code: false },
+    ...cleanNext,
+  ]);
+}
+
+function spansToPlainText(spans: InlineSpan[]): string {
+  return normalizeWhitespace(spans.map((s) => s.text).join(""));
 }
 
 function buildContentBlocks(
@@ -808,10 +1359,14 @@ function buildContentBlocks(
   const allLines = filteredPages.flat();
   if (allLines.length === 0) return [];
 
+  // Compute typical vertical line spacing within the same page & column.
   const lineGaps: number[] = [];
   for (const pageLines of filteredPages) {
     for (let i = 1; i < pageLines.length; i += 1) {
-      const gap = pageLines[i - 1].y - pageLines[i].y;
+      const prev = pageLines[i - 1];
+      const curr = pageLines[i];
+      if (prev.columnIndex !== curr.columnIndex) continue;
+      const gap = prev.y - curr.y;
       if (gap > medianFontSize * 0.6 && gap < medianFontSize * 3.5) {
         lineGaps.push(gap);
       }
@@ -819,14 +1374,28 @@ function buildContentBlocks(
   }
   const medianLineGap = simpleMedian(lineGaps, medianFontSize * 1.35);
 
-  const pageLeftMargin = new Map<number, number>();
-  const pageRightEdge = new Map<number, number>();
-  for (const pageLines of filteredPages) {
-    if (pageLines.length === 0) continue;
-    const bodyLines = pageLines.filter(
+  // Per-(page, column) body margins for accurate indent, width, and blockquote detection.
+  const columnGeometry = new Map<
+    string,
+    { left: number; right: number; width: number }
+  >();
+  const linesByColKey = new Map<string, VisualLine[]>();
+
+  for (const line of allLines) {
+    const key = `${line.pageNumber}:${line.columnIndex}`;
+    let arr = linesByColKey.get(key);
+    if (!arr) {
+      arr = [];
+      linesByColKey.set(key, arr);
+    }
+    arr.push(line);
+  }
+
+  for (const [key, lines] of linesByColKey.entries()) {
+    const bodyLines = lines.filter(
       (l) => !options.autoChapters || classifyHeading(l, medianFontSize) === null
     );
-    const ref = bodyLines.length >= 2 ? bodyLines : pageLines;
+    const ref = bodyLines.length >= 2 ? bodyLines : lines;
     const left = percentile(
       ref.map((l) => l.x),
       0.15,
@@ -837,34 +1406,102 @@ function buildContentBlocks(
       0.9,
       Math.max(...ref.map((l) => l.endX))
     );
-    pageLeftMargin.set(pageLines[0].pageNumber, left);
-    pageRightEdge.set(pageLines[0].pageNumber, right);
+    columnGeometry.set(key, {
+      left,
+      right,
+      width: Math.max(80, right - left),
+    });
   }
+
+  const getColGeo = (line: VisualLine) =>
+    columnGeometry.get(`${line.pageNumber}:${line.columnIndex}`) ?? {
+      left: line.columnLeft,
+      right: line.columnRight,
+      width: Math.max(80, line.columnRight - line.columnLeft),
+    };
+
+  const getIndent = (line: VisualLine) => {
+    const geo = getColGeo(line);
+    return line.isRtl ? geo.right - line.endX : line.x - geo.left;
+  };
+
+  // Detect blockquote lines: indented significantly past the column margin.
+  const blockquoteIndentThreshold = medianFontSize * 1.6;
+  const lineIsBlockquote = allLines.map((line, idx) => {
+    if (options.autoChapters && classifyHeading(line, medianFontSize) !== null) {
+      return false;
+    }
+    if (detectListMarker(line.text) !== null) return false;
+    const indent = getIndent(line);
+    if (indent < blockquoteIndentThreshold) return false;
+
+    const prevSameCol =
+      idx > 0 &&
+      allLines[idx - 1].pageNumber === line.pageNumber &&
+      allLines[idx - 1].columnIndex === line.columnIndex;
+    const nextSameCol =
+      idx < allLines.length - 1 &&
+      allLines[idx + 1].pageNumber === line.pageNumber &&
+      allLines[idx + 1].columnIndex === line.columnIndex;
+
+    const prevAlsoIndented =
+      prevSameCol && getIndent(allLines[idx - 1]) >= blockquoteIndentThreshold;
+    const nextAlsoIndented =
+      nextSameCol && getIndent(allLines[idx + 1]) >= blockquoteIndentThreshold;
+
+    // Consecutive indented lines OR a standalone deeply indented line separated by vertical space.
+    if (prevAlsoIndented || nextAlsoIndented) return true;
+    const gapAbove = prevSameCol
+      ? allLines[idx - 1].y - line.y
+      : medianLineGap * 2;
+    const gapBelow = nextSameCol
+      ? line.y - allLines[idx + 1].y
+      : medianLineGap * 2;
+    if (
+      indent >= medianFontSize * 2.4 &&
+      (gapAbove > medianLineGap * 1.2 || gapBelow > medianLineGap * 1.2)
+    ) {
+      return true;
+    }
+    return false;
+  });
 
   const blocks: ContentBlock[] = [];
   let prevLine: VisualLine | null = null;
   let prevBlockType: ContentBlockType | null = null;
 
-  for (const line of allLines) {
+  for (let i = 0; i < allLines.length; i += 1) {
+    const line = allLines[i];
     const headingLevel = options.autoChapters
       ? classifyHeading(line, medianFontSize)
       : null;
 
     if (headingLevel) {
-      const samePage = prevLine !== null && prevLine.pageNumber === line.pageNumber;
-      const verticalGap = samePage && prevLine ? prevLine.y - line.y : Infinity;
+      const sameCol =
+        prevLine !== null &&
+        prevLine.pageNumber === line.pageNumber &&
+        prevLine.columnIndex === line.columnIndex;
+      const verticalGap = sameCol && prevLine ? prevLine.y - line.y : Infinity;
 
       if (
         prevBlockType === headingLevel &&
-        samePage &&
+        sameCol &&
         verticalGap > 0 &&
         verticalGap <= line.fontSize * 1.9 &&
         blocks.length > 0
       ) {
-        const lastBlock = blocks[blocks.length - 1];
-        lastBlock.text = appendLineText(lastBlock.text, line.text);
+        const last = blocks[blocks.length - 1];
+        if (last.type === headingLevel) {
+          last.spans = appendSpans(last.spans, line.spans);
+          last.text = spansToPlainText(last.spans);
+        }
       } else {
-        blocks.push({ type: headingLevel, text: line.text });
+        const mergedSpans = mergeAdjacentSpans(line.spans);
+        blocks.push({
+          type: headingLevel,
+          text: spansToPlainText(mergedSpans),
+          spans: mergedSpans,
+        });
       }
 
       prevLine = line;
@@ -872,85 +1509,168 @@ function buildContentBlocks(
       continue;
     }
 
+    // List item detection (ul / ol)
+    const listMatch = detectListMarker(line.text);
+    if (listMatch) {
+      const strippedSpans = stripLeadingMarkerFromSpans(
+        line.spans,
+        listMatch.markerLength
+      );
+      const itemEntry: RichTextLine = {
+        text: spansToPlainText(strippedSpans),
+        spans: strippedSpans,
+      };
+
+      const last = blocks[blocks.length - 1];
+      if (last && last.type === listMatch.listType) {
+        last.items.push(itemEntry);
+        last.text = last.items.map((it) => it.text).join("\n");
+      } else {
+        blocks.push({
+          type: listMatch.listType,
+          text: itemEntry.text,
+          items: [itemEntry],
+        });
+      }
+      prevLine = line;
+      prevBlockType = listMatch.listType;
+      continue;
+    }
+
+    // Blockquote detection
+    if (lineIsBlockquote[i]) {
+      const last = blocks[blocks.length - 1];
+      const sameCol =
+        prevLine !== null &&
+        prevLine.pageNumber === line.pageNumber &&
+        prevLine.columnIndex === line.columnIndex;
+
+      if (last && last.type === "blockquote") {
+        const lastPara = last.paragraphs[last.paragraphs.length - 1];
+        const gap = sameCol && prevLine ? prevLine.y - line.y : 0;
+        const shouldBreakPara =
+          sameCol && gap > medianLineGap * 1.35 && options.smartReflow;
+        if (shouldBreakPara || !options.smartReflow) {
+          const merged = mergeAdjacentSpans(line.spans);
+          last.paragraphs.push({ text: spansToPlainText(merged), spans: merged });
+        } else {
+          lastPara.spans = appendSpans(lastPara.spans, line.spans);
+          lastPara.text = spansToPlainText(lastPara.spans);
+        }
+        last.text = last.paragraphs.map((p) => p.text).join("\n");
+      } else {
+        const merged = mergeAdjacentSpans(line.spans);
+        blocks.push({
+          type: "blockquote",
+          text: spansToPlainText(merged),
+          paragraphs: [{ text: spansToPlainText(merged), spans: merged }],
+        });
+      }
+      prevLine = line;
+      prevBlockType = "blockquote";
+      continue;
+    }
+
+    // Reflow wrapped continuation line into previous list item when indented past marker.
+    if (
+      options.smartReflow &&
+      (prevBlockType === "ul" || prevBlockType === "ol") &&
+      prevLine !== null &&
+      prevLine.pageNumber === line.pageNumber &&
+      prevLine.columnIndex === line.columnIndex
+    ) {
+      const gap = prevLine.y - line.y;
+      const listIndent = getIndent(line);
+      if (gap <= medianLineGap * 1.35 && listIndent >= medianFontSize * 0.6) {
+        const last = blocks[blocks.length - 1];
+        if (last && (last.type === "ul" || last.type === "ol")) {
+          const lastItem = last.items[last.items.length - 1];
+          lastItem.spans = appendSpans(lastItem.spans, line.spans);
+          lastItem.text = spansToPlainText(lastItem.spans);
+          last.text = last.items.map((it) => it.text).join("\n");
+          prevLine = line;
+          continue;
+        }
+      }
+    }
+
+    // Standard body line
     if (!options.smartReflow) {
-      blocks.push({ type: "p", text: line.text.replace(/\u00AD/g, "") });
+      const merged = mergeAdjacentSpans(line.spans);
+      blocks.push({ type: "p", text: spansToPlainText(merged), spans: merged });
       prevLine = line;
       prevBlockType = "p";
       continue;
     }
 
     if (prevBlockType !== "p" || blocks.length === 0 || prevLine === null) {
-      blocks.push({ type: "p", text: line.text.replace(/\u00AD/g, "") });
+      const merged = mergeAdjacentSpans(line.spans);
+      blocks.push({ type: "p", text: spansToPlainText(merged), spans: merged });
       prevLine = line;
       prevBlockType = "p";
       continue;
     }
 
-    let shouldBreak = false;
+    const last = blocks[blocks.length - 1];
+    if (last.type !== "p") {
+      const merged = mergeAdjacentSpans(line.spans);
+      blocks.push({ type: "p", text: spansToPlainText(merged), spans: merged });
+      prevLine = line;
+      prevBlockType = "p";
+      continue;
+    }
 
-    const currentIsList = LIST_START_RE.test(line.text);
-    const samePage = prevLine.pageNumber === line.pageNumber;
+    // Smart paragraph break rules:
+    // 1. Vertical gap exceeds 1.35x median line spacing.
+    // 2. Previous line ends shorter than 80% of column width AND ends with sentence punctuation.
+    // 3. Next line has a first-line paragraph indent.
+    let shouldBreak = false;
+    const sameCol =
+      prevLine.pageNumber === line.pageNumber &&
+      prevLine.columnIndex === line.columnIndex;
     const prevEndsWithTerminal = TERMINAL_PUNCT_RE.test(prevLine.text);
     const prevEndsWithHyphen = /[A-Za-z]{2,}-$/.test(
       prevLine.text.replace(/\u00AD/g, "")
     );
 
-    if (currentIsList) {
-      shouldBreak = true;
-    } else if (samePage) {
+    const prevGeo = getColGeo(prevLine);
+    const currGeo = getColGeo(line);
+    const prevWidth = prevLine.isRtl
+      ? prevGeo.right - prevLine.x
+      : prevLine.endX - prevGeo.left;
+    const isShortTerminalLine =
+      !prevEndsWithHyphen &&
+      prevEndsWithTerminal &&
+      prevWidth < prevGeo.width * 0.8;
+    const hasFirstLineIndent = line.isRtl
+      ? line.endX < currGeo.right - medianFontSize * 0.85
+      : line.x > currGeo.left + medianFontSize * 0.85;
+
+    if (sameCol) {
       const gap = prevLine.y - line.y;
-      if (gap > medianLineGap * 1.38) {
+      if (gap > medianLineGap * 1.35) {
         shouldBreak = true;
-      }
-
-      const leftMargin = pageLeftMargin.get(line.pageNumber) ?? line.x;
-      const rightEdge = pageRightEdge.get(line.pageNumber) ?? line.endX;
-      const bodyWidth = Math.max(100, rightEdge - leftMargin);
-
-      // Mirror indentation and short-line geometry for RTL paragraphs.
-      const prevWidth = prevLine.isRtl
-        ? rightEdge - prevLine.x
-        : prevLine.endX - leftMargin;
-      const isIndented = line.isRtl
-        ? line.endX < rightEdge - medianFontSize * 0.9
-        : line.x > leftMargin + medianFontSize * 0.9;
-
-      if (isIndented && (prevEndsWithTerminal || prevWidth < bodyWidth * 0.85)) {
+      } else if (isShortTerminalLine) {
         shouldBreak = true;
-      }
-
-      if (
-        !prevEndsWithHyphen &&
-        prevEndsWithTerminal &&
-        prevWidth < bodyWidth * 0.78
-      ) {
+      } else if (hasFirstLineIndent) {
         shouldBreak = true;
       }
     } else {
       const startsLowercase = /^[a-z]/.test(line.text);
-      if (prevEndsWithTerminal && !startsLowercase && !prevEndsWithHyphen) {
-        const prevLeft = pageLeftMargin.get(prevLine.pageNumber) ?? prevLine.x;
-        const prevRight = pageRightEdge.get(prevLine.pageNumber) ?? prevLine.endX;
-        const prevBodyWidth = Math.max(100, prevRight - prevLeft);
-        const prevWidth = prevLine.isRtl
-          ? prevRight - prevLine.x
-          : prevLine.endX - prevLeft;
-        const currLeft = pageLeftMargin.get(line.pageNumber) ?? line.x;
-        const currRight = pageRightEdge.get(line.pageNumber) ?? line.endX;
-        const currIndented = line.isRtl
-          ? line.endX < currRight - medianFontSize * 0.9
-          : line.x > currLeft + medianFontSize * 0.9;
-        if (currIndented || prevWidth < prevBodyWidth * 0.84) {
-          shouldBreak = true;
-        }
+      if (
+        !startsLowercase &&
+        (isShortTerminalLine || (prevEndsWithTerminal && hasFirstLineIndent))
+      ) {
+        shouldBreak = true;
       }
     }
 
     if (shouldBreak) {
-      blocks.push({ type: "p", text: line.text.replace(/\u00AD/g, "") });
+      const merged = mergeAdjacentSpans(line.spans);
+      blocks.push({ type: "p", text: spansToPlainText(merged), spans: merged });
     } else {
-      const lastBlock = blocks[blocks.length - 1];
-      lastBlock.text = appendLineText(lastBlock.text, line.text);
+      last.spans = appendSpans(last.spans, line.spans);
+      last.text = spansToPlainText(last.spans);
     }
 
     prevLine = line;
@@ -975,18 +1695,33 @@ function formatChapterFileName(index: number): string {
 }
 
 /**
- * Pure transformation stage: converts extracted PDF text geometry into cleaned,
- * reflowed chapters according to user toggles. Runs instantaneously on toggle changes.
+ * Pure transformation stage: splits columns, detects cross-page headers/footers,
+ * preserves inline formatting/blockquotes/lists, and builds Kindle-ready chapters.
  */
 export function processPdfToChapters(
   extracted: ExtractedPdfData,
   options: ConversionOptions,
   fallbackTitle?: string
 ): ProcessedBook {
-  const rawPageLines = extracted.pages.map((page) => groupPageItemsIntoLines(page));
+  const pageIsRtl =
+    extracted.direction === "rtl" ||
+    isRtlLanguage(extracted.suggestedLanguage || "");
+
+  let columnsDetectedPages = 0;
+  const rawPageLines: VisualLine[][] = extracted.pages.map((page) => {
+    const colGroups = splitPageIntoColumns(page, pageIsRtl);
+    if (colGroups.some((g) => g.columnCount === 2)) {
+      columnsDetectedPages += 1;
+    }
+    const pageLines: VisualLine[] = [];
+    for (const group of colGroups) {
+      pageLines.push(...groupItemsIntoVisualLines(page, group));
+    }
+    return pageLines;
+  });
 
   const { filteredPages, strippedCount } = options.stripHeadersFooters
-    ? stripHeadersFootersAndPageNumbers(rawPageLines, extracted.pageCount)
+    ? stripRepeatingHeadersAndFooters(rawPageLines)
     : { filteredPages: rawPageLines, strippedCount: 0 };
 
   const allRemainingLines = filteredPages.flat();
@@ -1015,7 +1750,7 @@ export function processPdfToChapters(
   if (options.autoChapters && blocks.length > 0) {
     const h1Count = blocks.filter((b) => b.type === "h1").length;
     const h2Count = blocks.filter((b) => b.type === "h2").length;
-    const splitTag: ContentBlockType | null =
+    const splitTag: "h1" | "h2" | null =
       h1Count >= 1 ? "h1" : h2Count >= 2 ? "h2" : null;
 
     if (splitTag) {
@@ -1051,16 +1786,18 @@ export function processPdfToChapters(
   }
 
   if (chapters.length === 0) {
-    const fallbackBlocks =
+    const emptyMessage =
+      direction === "rtl"
+        ? "لم يُعثر على نص قابل للتحديد داخل ملف PDF هذا. تتطلب ملفات الصور الممسوحة ضوئياً معالجة OCR قبل التحويل إلى EPUB."
+        : "No selectable text could be extracted from this PDF. Scanned image-only PDFs require OCR before converting to a reflowable EPUB.";
+    const fallbackBlocks: ContentBlock[] =
       blocks.length > 0
         ? blocks
         : [
             {
-              type: "p" as const,
-              text:
-                direction === "rtl"
-                  ? "لم يُعثر على نص قابل للتحديد داخل ملف PDF هذا. تتطلب ملفات الصور الممسوحة ضوئياً معالجة OCR قبل التحويل إلى EPUB."
-                  : "No selectable text could be extracted from this PDF. Scanned image-only PDFs require OCR before converting to a reflowable EPUB.",
+              type: "p",
+              text: emptyMessage,
+              spans: [{ text: emptyMessage }],
             },
           ];
     chapters = [
@@ -1086,6 +1823,7 @@ export function processPdfToChapters(
       paragraphCount,
       strippedLinesCount: strippedCount,
       medianFontSize: Number(medianFontSize.toFixed(1)),
+      columnsDetectedPages,
     },
   };
 }
@@ -1184,6 +1922,52 @@ h2 + p {
   text-indent: 0;
 }
 
+blockquote {
+  margin: 0.9em 1.5em;
+  padding-left: 0.9em;
+  border-left: 2px solid currentColor;
+  font-style: italic;
+}
+
+html[dir="rtl"] blockquote {
+  padding-left: 0;
+  padding-right: 0.9em;
+  border-left: none;
+  border-right: 2px solid currentColor;
+  font-style: normal;
+}
+
+blockquote p + p {
+  text-indent: 0;
+  margin-top: 0.45em;
+}
+
+ul,
+ol {
+  margin: 0.7em 0;
+  padding-left: 1.6em;
+  padding-right: 0;
+}
+
+html[dir="rtl"] ul,
+html[dir="rtl"] ol {
+  padding-left: 0;
+  padding-right: 1.6em;
+}
+
+li {
+  margin: 0.25em 0;
+}
+
+code {
+  font-family: monospace;
+  font-size: 0.92em;
+}
+
+bdi {
+  unicode-bidi: isolate;
+}
+
 .cover-wrapper {
   text-align: center;
   margin: 0;
@@ -1238,6 +2022,30 @@ function buildCoverXhtml(
 `;
 }
 
+function renderBlockToXhtml(block: ContentBlock, isRtl: boolean): string {
+  if (block.type === "h1" || block.type === "h2") {
+    const inner = renderSpansToXhtml(block.spans, isRtl, { omitBold: true });
+    return `  <${block.type}>${inner}</${block.type}>`;
+  }
+  if (block.type === "p") {
+    const inner = renderSpansToXhtml(block.spans, isRtl);
+    return `  <p>${inner}</p>`;
+  }
+  if (block.type === "blockquote") {
+    const paras = block.paragraphs
+      .map((p) => `    <p>${renderSpansToXhtml(p.spans, isRtl)}</p>`)
+      .join("\n");
+    return `  <blockquote>\n${paras}\n  </blockquote>`;
+  }
+  if (block.type === "ul" || block.type === "ol") {
+    const items = block.items
+      .map((it) => `    <li>${renderSpansToXhtml(it.spans, isRtl)}</li>`)
+      .join("\n");
+    return `  <${block.type}>\n${items}\n  </${block.type}>`;
+  }
+  return "";
+}
+
 function buildChapterXhtml(
   chapter: Chapter,
   language: string,
@@ -1245,12 +2053,10 @@ function buildChapterXhtml(
 ): string {
   const safeLang = escapeXml(language || "en");
   const safeTitle = escapeXml(chapter.title);
-  const dirAttr = direction === "rtl" ? ' dir="rtl"' : "";
+  const isRtl = direction === "rtl";
+  const dirAttr = isRtl ? ' dir="rtl"' : "";
   const bodyHtml = chapter.blocks
-    .map((block) => {
-      const escaped = escapeXml(block.text);
-      return `  <${block.type}>${escaped}</${block.type}>`;
-    })
+    .map((block) => renderBlockToXhtml(block, isRtl))
     .join("\n");
 
   return `<?xml version="1.0" encoding="UTF-8"?>
@@ -1393,7 +2199,9 @@ function buildContentOpf(
     )
     .join("\n");
 
-  const coverSpine = cover ? `    <itemref idref="cover-page" linear="no"/>\n` : "";
+  const coverSpine = cover
+    ? `    <itemref idref="cover-page" linear="no"/>\n`
+    : "";
   const chapterSpine = book.chapters
     .map((chapter) => `    <itemref idref="${escapeXml(chapter.id)}"/>`)
     .join("\n");
@@ -1453,7 +2261,8 @@ export function buildKindleEpubZip(
   zip.file("META-INF/container.xml", buildContainerXml());
   zip.file("OEBPS/styles.css", buildStylesCss());
 
-  let coverSpec: { fileName: string; mimeType: "image/jpeg" | "image/png" } | null = null;
+  let coverSpec: { fileName: string; mimeType: "image/jpeg" | "image/png" } | null =
+    null;
   if (cover && cover.bytes.byteLength > 0) {
     const ext = cover.mimeType === "image/png" ? "png" : "jpg";
     const coverFileName = `cover.${ext}`;
@@ -1543,6 +2352,82 @@ export async function buildBatchEpubsZip(
   });
 }
 
+/**
+ * Fast pixel pass for OCR preprocessing: converts RGBA ImageData to grayscale,
+ * boosts contrast (1.45x), and applies Otsu adaptive threshold binarization
+ * (pure black text on white background).
+ */
+export function binarizeImageDataPixels(
+  data: Uint8ClampedArray,
+  contrastFactor = 1.45
+): number {
+  const pixelCount = data.length >> 2;
+  if (pixelCount === 0) return 128;
+
+  const histogram = new Uint32Array(256);
+
+  for (let i = 0; i < data.length; i += 4) {
+    const lum = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+    const contrasted = (lum - 128) * contrastFactor + 128;
+    const clamped =
+      contrasted < 0 ? 0 : contrasted > 255 ? 255 : Math.round(contrasted);
+    data[i] = clamped;
+    histogram[clamped] += 1;
+  }
+
+  // Otsu threshold selection (maximizes between-class variance).
+  let sumTotal = 0;
+  for (let t = 0; t < 256; t += 1) {
+    sumTotal += t * histogram[t];
+  }
+
+  let sumBg = 0;
+  let weightBg = 0;
+  let maxVariance = -1;
+  let threshold = 128;
+
+  for (let t = 0; t < 256; t += 1) {
+    weightBg += histogram[t];
+    if (weightBg === 0) continue;
+    const weightFg = pixelCount - weightBg;
+    if (weightFg === 0) break;
+
+    sumBg += t * histogram[t];
+    const meanBg = sumBg / weightBg;
+    const meanFg = (sumTotal - sumBg) / weightFg;
+    const diff = meanBg - meanFg;
+    const variance = weightBg * weightFg * diff * diff;
+    if (variance > maxVariance) {
+      maxVariance = variance;
+      threshold = t;
+    }
+  }
+
+  // Clamp slightly so near-blank white pages stay clean white.
+  threshold = Math.min(220, Math.max(40, threshold));
+
+  for (let i = 0; i < data.length; i += 4) {
+    const val = data[i] < threshold ? 0 : 255;
+    data[i] = val;
+    data[i + 1] = val;
+    data[i + 2] = val;
+    data[i + 3] = 255;
+  }
+
+  return threshold;
+}
+
+/**
+ * Applies grayscale, contrast boost, and adaptive binarization in place on a canvas.
+ */
+export function preprocessCanvasForOcr(canvas: HTMLCanvasElement): void {
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  if (!ctx || canvas.width <= 0 || canvas.height <= 0) return;
+  const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  binarizeImageDataPixels(imageData.data);
+  ctx.putImageData(imageData, 0, 0);
+}
+
 function dataUrlToBytes(dataUrl: string): Uint8Array {
   const base64 = dataUrl.split(",")[1] || "";
   const binary = atob(base64);
@@ -1602,8 +2487,8 @@ async function renderPageOneAsCover(
 }
 
 /**
- * Extracts text geometry, metadata, Arabic/RTL direction, text integrity report,
- * and Page 1 cover image from a PDF File using self-hosted pdfjs-dist worker & CMaps.
+ * Extracts text geometry, rich font metadata (bold/italic/monospace), Arabic/RTL
+ * direction, text quality report, and Page 1 cover image from a PDF File.
  */
 export async function extractPdfDocument(
   file: File,
@@ -1630,6 +2515,7 @@ export async function extractPdfDocument(
     cMapPacked: true,
     standardFontDataUrl: "/standard_fonts/",
     useSystemFonts: true,
+    fontExtraProperties: true,
   });
 
   const pdf = await loadingTask.promise;
@@ -1642,10 +2528,18 @@ export async function extractPdfDocument(
     try {
       const meta = await pdf.getMetadata();
       const info = meta?.info as Record<string, unknown> | undefined;
-      if (info && typeof info.Title === "string" && info.Title.trim().length > 0) {
+      if (
+        info &&
+        typeof info.Title === "string" &&
+        info.Title.trim().length > 0
+      ) {
         suggestedTitle = normalizeArabicText(info.Title).trim();
       }
-      if (info && typeof info.Author === "string" && info.Author.trim().length > 0) {
+      if (
+        info &&
+        typeof info.Author === "string" &&
+        info.Author.trim().length > 0
+      ) {
         suggestedAuthor = normalizeArabicText(info.Author).trim();
       }
     } catch {
@@ -1658,7 +2552,14 @@ export async function extractPdfDocument(
     for (let pageNumber = 1; pageNumber <= totalPages; pageNumber += 1) {
       const page = await pdf.getPage(pageNumber);
       const viewport = page.getViewport({ scale: 1 });
+      // Resolve embedded font descriptors (FreeSerifBold, FreeSerifItalic, etc.) into page.commonObjs.
+      try {
+        await page.getOperatorList();
+      } catch {
+        // Non-fatal: fall back to textContent.styles + fontName heuristics.
+      }
       const textContent = await page.getTextContent();
+      const styles = textContent.styles ?? {};
 
       const items: RawTextItem[] = [];
       for (const rawItem of textContent.items) {
@@ -1678,6 +2579,26 @@ export async function extractPdfDocument(
         const dir =
           rawItem.dir === "rtl" || rawItem.dir === "ttb" ? rawItem.dir : "ltr";
 
+        const fontName = rawItem.fontName || "";
+        const styleEntry = styles[fontName];
+        let commonObj: Record<string, unknown> | null = null;
+        try {
+          if (fontName && page.commonObjs.has(fontName)) {
+            const candidate = page.commonObjs.get(fontName);
+            if (candidate && typeof candidate === "object") {
+              commonObj = candidate as Record<string, unknown>;
+            }
+          }
+        } catch {
+          commonObj = null;
+        }
+
+        const fontMeta = inferFontStyles(
+          fontName,
+          styleEntry?.fontFamily,
+          commonObj
+        );
+
         items.push({
           str: rawItem.str,
           x,
@@ -1685,8 +2606,11 @@ export async function extractPdfDocument(
           width: Number(rawItem.width) || 0,
           height: Number(rawItem.height) || fontSize,
           fontSize,
-          fontName: rawItem.fontName || "",
-          isBold: isLikelyBoldFont(rawItem.fontName || ""),
+          fontName,
+          fontFamily: fontMeta.fontFamily,
+          isBold: fontMeta.bold,
+          isItalic: fontMeta.italic,
+          isCode: fontMeta.code,
           hasEOL: Boolean(rawItem.hasEOL),
           dir,
         });
@@ -1704,7 +2628,10 @@ export async function extractPdfDocument(
           phase: "cover",
           currentPage: 1,
           totalPages,
-          percent: Math.min(92, Math.round((1 / Math.max(1, totalPages)) * 82) + 8),
+          percent: Math.min(
+            92,
+            Math.round((1 / Math.max(1, totalPages)) * 82) + 8
+          ),
         });
         try {
           extractedCover = await renderPageOneAsCover(page);
@@ -1751,6 +2678,191 @@ export async function extractPdfDocument(
       extractedCover,
     };
   } finally {
+    await loadingTask.destroy();
+  }
+}
+
+/**
+ * High-DPI local OCR extraction using Tesseract.js (2.5x canvas scale ~250-300 DPI)
+ * with grayscale + contrast + Otsu adaptive threshold binarization.
+ * Immediately frees canvas memory after every page to prevent tab crashes on large books.
+ */
+export async function extractPdfWithOcr(
+  file: File,
+  ocrLanguages: string[] = ["ara", "eng"],
+  onProgress?: (progress: ExtractionProgress) => void
+): Promise<ExtractedPdfData> {
+  if (typeof window === "undefined") {
+    throw new Error("OCR extraction must run in the browser.");
+  }
+
+  onProgress?.({
+    phase: "loading",
+    currentPage: 0,
+    totalPages: 0,
+    percent: 3,
+  });
+
+  const [pdfjs, tesseract] = await Promise.all([
+    import("pdfjs-dist"),
+    import("tesseract.js"),
+  ]);
+  pdfjs.GlobalWorkerOptions.workerSrc = "/pdf.worker.min.mjs";
+
+  const arrayBuffer = await file.arrayBuffer();
+  const loadingTask = pdfjs.getDocument({
+    data: new Uint8Array(arrayBuffer),
+    cMapUrl: "/cmaps/",
+    cMapPacked: true,
+    standardFontDataUrl: "/standard_fonts/",
+    useSystemFonts: true,
+  });
+
+  const pdf = await loadingTask.promise;
+  let activePage = 0;
+  const totalPages = pdf.numPages;
+
+  const worker = await tesseract.createWorker(
+    ocrLanguages,
+    tesseract.OEM.LSTM_ONLY,
+    {
+      logger: (msg) => {
+        if (msg.status === "recognizing text" && activePage > 0) {
+          const base = ((activePage - 1) / Math.max(1, totalPages)) * 88 + 8;
+          const slice = (1 / Math.max(1, totalPages)) * 88;
+          onProgress?.({
+            phase: "ocr",
+            currentPage: activePage,
+            totalPages,
+            percent: Math.min(97, Math.round(base + slice * (msg.progress || 0))),
+          });
+        }
+      },
+    }
+  );
+
+  try {
+    await worker.setParameters({ user_defined_dpi: "250" });
+
+    const pages: ExtractedPage[] = [];
+    let extractedCover: CoverImage | null = null;
+    const OCR_SCALE = 2.5; // ~250-300 DPI for sharp Arabic & Latin OCR accuracy.
+
+    for (let pageNumber = 1; pageNumber <= totalPages; pageNumber += 1) {
+      activePage = pageNumber;
+      const page = await pdf.getPage(pageNumber);
+      const baseViewport = page.getViewport({ scale: 1 });
+
+      if (pageNumber === 1) {
+        try {
+          extractedCover = await renderPageOneAsCover(page);
+        } catch {
+          extractedCover = null;
+        }
+      }
+
+      const ocrViewport = page.getViewport({ scale: OCR_SCALE });
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.max(1, Math.floor(ocrViewport.width));
+      canvas.height = Math.max(1, Math.floor(ocrViewport.height));
+
+      let recognizedText = "";
+      try {
+        const ctx = canvas.getContext("2d", { willReadFrequently: true });
+        if (ctx) {
+          ctx.fillStyle = "#ffffff";
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+        }
+
+        await page.render({
+          canvas,
+          viewport: ocrViewport,
+          background: "#ffffff",
+        }).promise;
+
+        preprocessCanvasForOcr(canvas);
+
+        const result = await worker.recognize(canvas, {}, { text: true });
+        recognizedText = result.data.text || "";
+      } finally {
+        // Release GPU/RAM canvas buffer immediately after each page.
+        canvas.width = 0;
+        canvas.height = 0;
+        page.cleanup();
+      }
+
+      const rawLines = recognizedText
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter((l) => l.length > 0);
+      const lineStep =
+        rawLines.length > 0
+          ? Math.max(14, (baseViewport.height * 0.84) / rawLines.length)
+          : 16;
+
+      const items: RawTextItem[] = rawLines.map((lineText, idx) => {
+        const rtlCount = countMatches(lineText, RTL_CHAR_RE);
+        const ltrCount = countMatches(lineText, LTR_LETTER_RE);
+        const isLineRtl = rtlCount > 0 && rtlCount >= ltrCount * 0.6;
+        return {
+          str: lineText,
+          x: 72,
+          y: baseViewport.height * 0.9 - idx * lineStep,
+          width: Math.max(60, baseViewport.width - 144),
+          height: 12,
+          fontSize: 12,
+          fontName: "ocr",
+          isBold: false,
+          isItalic: false,
+          isCode: false,
+          hasEOL: true,
+          dir: isLineRtl ? "rtl" : "ltr",
+        };
+      });
+
+      pages.push({
+        pageNumber,
+        width: baseViewport.width,
+        height: baseViewport.height,
+        items,
+      });
+
+      onProgress?.({
+        phase: "ocr",
+        currentPage: pageNumber,
+        totalPages,
+        percent: Math.min(
+          98,
+          Math.round((pageNumber / Math.max(1, totalPages)) * 88) + 8
+        ),
+      });
+    }
+
+    const textQuality = analyzeTextQuality(pages);
+    const { language: suggestedLanguage, direction } =
+      detectLanguageAndDirection(pages);
+
+    onProgress?.({
+      phase: "done",
+      currentPage: totalPages,
+      totalPages,
+      percent: 100,
+    });
+
+    return {
+      fileName: file.name,
+      fileSize: file.size,
+      pageCount: totalPages,
+      pages,
+      suggestedTitle: cleanTitleFromFilename(file.name),
+      suggestedAuthor: "",
+      suggestedLanguage,
+      direction,
+      textQuality,
+      extractedCover,
+    };
+  } finally {
+    await worker.terminate();
     await loadingTask.destroy();
   }
 }

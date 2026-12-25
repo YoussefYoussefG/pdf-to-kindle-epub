@@ -120,6 +120,74 @@ body {
   text-indent: 0;
 }
 
+.kindle-preview blockquote {
+  margin: 1rem 1.25rem;
+  padding-left: 0.9rem;
+  border-left: 2px solid #c9b9a0;
+  font-style: italic;
+  color: #44403c;
+}
+
+.dark .kindle-preview blockquote {
+  border-left-color: #574c40;
+  color: #d6cec2;
+}
+
+.kindle-preview[dir="rtl"] blockquote {
+  padding-left: 0;
+  padding-right: 0.9rem;
+  border-left: none;
+  border-right: 2px solid #c9b9a0;
+  font-style: normal;
+}
+
+.dark .kindle-preview[dir="rtl"] blockquote {
+  border-right-color: #574c40;
+}
+
+.kindle-preview blockquote p + p {
+  text-indent: 0;
+  margin-top: 0.45rem;
+}
+
+.kindle-preview ul {
+  list-style-type: disc;
+  margin: 0.75rem 0;
+  padding-left: 1.5rem;
+}
+
+.kindle-preview ol {
+  list-style-type: decimal;
+  margin: 0.75rem 0;
+  padding-left: 1.5rem;
+}
+
+.kindle-preview[dir="rtl"] ul,
+.kindle-preview[dir="rtl"] ol {
+  padding-left: 0;
+  padding-right: 1.5rem;
+}
+
+.kindle-preview li {
+  margin: 0.28rem 0;
+}
+
+.kindle-preview code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.875em;
+  background-color: #f3ede2;
+  padding: 0.1em 0.35em;
+  border-radius: 0.25rem;
+}
+
+.dark .kindle-preview code {
+  background-color: #2a2520;
+}
+
+.kindle-preview bdi {
+  unicode-bidi: isolate;
+}
+
 /* Subtle editorial scrollbars */
 .editorial-scroll::-webkit-scrollbar {
   width: 6px;
