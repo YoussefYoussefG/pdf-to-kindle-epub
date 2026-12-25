@@ -182,8 +182,11 @@ const ARABIC_MOJIBAKE_RE = /(?:[\u00D8\u00D9][\u0080-\u00BF]){2,}/;
 // Detects Arabic letters (incl. tatweel U+0640) directly glued (zero space) to ASCII
 // letters, digits, or stray encoding symbols (characteristic of Adobe InDesign / custom
 // Arabic PDF fonts whose /ToUnicode table maps Arabic ligatures to ASCII codes).
+// Also catches MacRoman/WinAnsi/C1 control & symbol bytes (Apple Pages / AdobeNaskh exports
+// whose multi-letter ligature glyphs lack /ToUnicode entries) and brackets sandwiched
+// between Arabic letters (e.g. "ا[ـفكر").
 const ARABIC_ASCII_GLUE_RE =
-  /[\u0621-\u064A\u066E-\u06D3\u06FA-\u06FF][A-Za-z0-9^`~|\\]|[A-Za-z0-9^`~|\\][\u0621-\u064A\u066E-\u06D3\u06FA-\u06FF]/g;
+  /[\u0621-\u064A\u066E-\u06D3\u06FA-\u06FF][A-Za-z0-9^`~|\\$%&\u0080-\u009F\u00A4\u00A5\u00A7\u00AF\u00B0\u00B2\u00B4\u00B7\u00B9\u00BA\u00BC\u00BD\u02DC\u0153\u0161\u0178\u017E\u2020\u2021\u2039\u203A\u2122]|[A-Za-z0-9^`~|\\$%&\u0080-\u009F\u00A4\u00A5\u00A7\u00AF\u00B0\u00B2\u00B4\u00B7\u00B9\u00BA\u00BC\u00BD\u02DC\u0153\u0161\u0178\u017E\u2020\u2021\u2039\u203A\u2122][\u0621-\u064A\u066E-\u06D3\u06FA-\u06FF]|[\u0621-\u064A\u066E-\u06D3\u06FA-\u06FF][[\]{}][\u0621-\u064A\u066E-\u06D3\u06FA-\u06FF]/g;
 
 // Short mixed Latin+digit tokens (e.g. "h5", "f5e", "4a") excluding common acronyms/versions.
 const MIXED_ASCII_GARBAGE_TOKEN_RE =
@@ -211,7 +214,8 @@ const RTL_LANG_PREFIXES = [
 const EMBEDDED_LTR_RE =
   /(?:https?:\/\/[^\s<>()]+|www\.[^\s<>()]+|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|[A-Za-z][A-Za-z0-9._+#/'’:-]*(?:\s+[A-Za-z0-9][A-Za-z0-9._+#/'’:-]*)*|[0-9]+(?:[.,:/-][0-9]+)*%?)/g;
 
-const BOLD_FONT_RE = /bold|black|heavy|semibold|demibold|extrabold|medi/i;
+// NOTE: "Medium" is a regular text weight (e.g. AdobeNaskh-Medium), not bold.
+const BOLD_FONT_RE = /bold|black|heavy|semibold|demibold|extrabold/i;
 const ITALIC_FONT_RE = /italic|oblique|\bslant\b|(?:^|[-_\s,])ital(?:$|[-_\s,])/i;
 const CODE_FONT_RE =
   /mono|courier|consolas|menlo|monaco|fira\s*code|jetbrains|source\s*code|inconsolata|lucida\s*console|dejavu\s*sans\s*mono/i;
@@ -2648,6 +2652,779 @@ async function renderPageOneAsCover(
   };
 }
 
+// ---------------------------------------------------------------------------
+// Deterministic PDF /Differences + operator-list Arabic glyph decoder.
+//
+// Some producers (Apple Pages / Quartz PDFContext with AdobeNaskh, legacy InDesign exports)
+// write multi-letter Arabic ligature glyphs and OpenType i'jam dot/hamza marks (CCMP) WITHOUT
+// /ToUnicode entries, so getTextContent() yields raw ASCII/MacRoman bytes in scrambled order.
+// The exact glyph names (/Encoding /Differences) and advance widths (/Widths) ARE stored in
+// the PDF, so we decode directly from page.getOperatorList() instead of guessing or using OCR.
+// ---------------------------------------------------------------------------
+
+export interface PdfFontGlyphTable {
+  baseFont: string;
+  codeMap: Map<number, string>;
+  widths: Map<number, number>;
+  hasArabicOpenTypeGlyphs: boolean;
+}
+
+export type PdfDecodedGlyph =
+  | { type: "text"; text: string }
+  | { type: "ccmp"; mark: string };
+
+const CCMP_GLYPH_RE = /^ar.*CCMP$/i;
+const UNICODE_GLYPH_NAME_RE = /^(?:uni|u)((?:[0-9A-Fa-f]{4})+)$/;
+
+/**
+ * Decodes an Adobe glyph name ("uni062A", "u06440627", "uni0644.i", "period.ar") into text,
+ * or flags OpenType Arabic i'jam mark glyphs ("arDotAboveCCMP") for spatial composition.
+ */
+export function decodePdfGlyphName(glyphName: string): PdfDecodedGlyph | null {
+  if (!glyphName) return null;
+  if (CCMP_GLYPH_RE.test(glyphName)) return { type: "ccmp", mark: glyphName };
+  if (glyphName === "period.ar") return { type: "text", text: "." };
+
+  const base = glyphName.split(".")[0];
+  const match = base.match(UNICODE_GLYPH_NAME_RE);
+  if (!match) return null;
+
+  const hex = match[1];
+  let text = "";
+  for (let i = 0; i < hex.length; i += 4) {
+    text += String.fromCodePoint(Number.parseInt(hex.slice(i, i + 4), 16));
+  }
+  return { type: "text", text };
+}
+
+/**
+ * Parses every font dictionary in the raw PDF bytes for /BaseFont, /Encoding /Differences,
+ * /FirstChar and /Widths so glyph names and exact advance widths can be recovered.
+ */
+export function parsePdfFontGlyphTables(
+  pdfBytes: Uint8Array
+): Map<string, PdfFontGlyphTable> {
+  const tables = new Map<string, PdfFontGlyphTable>();
+  let source = "";
+  try {
+    source = new TextDecoder("latin1").decode(pdfBytes);
+  } catch {
+    return tables;
+  }
+
+  let cursor = 0;
+  while ((cursor = source.indexOf("/BaseFont", cursor)) !== -1) {
+    const hit = cursor;
+    cursor += 9;
+
+    const objStart = source.lastIndexOf(" obj", hit);
+    const objEnd = source.indexOf("endobj", hit);
+    if (objStart < 0 || objEnd < 0 || objEnd - objStart > 400_000) continue;
+
+    const body = source.slice(objStart + 4, objEnd);
+    const nameMatch = body.match(/\/BaseFont\s*\/([^\s/[\]<>()]+)/);
+    if (!nameMatch) continue;
+    const baseFont = nameMatch[1];
+
+    let table = tables.get(baseFont);
+    if (!table) {
+      table = {
+        baseFont,
+        codeMap: new Map(),
+        widths: new Map(),
+        hasArabicOpenTypeGlyphs: false,
+      };
+      tables.set(baseFont, table);
+    }
+
+    const diffMatch = body.match(/\/Differences\s*\[([^\]]*)\]/);
+    if (diffMatch) {
+      const tokens = diffMatch[1].match(/\d+|\/[^\s/[\]<>()]+/g) ?? [];
+      let code = 0;
+      for (const token of tokens) {
+        if (token.startsWith("/")) {
+          const glyphName = token.slice(1);
+          table.codeMap.set(code, glyphName);
+          code += 1;
+
+          const decoded = decodePdfGlyphName(glyphName);
+          if (decoded?.type === "ccmp") {
+            table.hasArabicOpenTypeGlyphs = true;
+          } else if (
+            decoded?.type === "text" &&
+            decoded.text.length >= 2 &&
+            /[\u0621-\u064A\u066E-\u06D3]/.test(decoded.text)
+          ) {
+            table.hasArabicOpenTypeGlyphs = true;
+          }
+        } else {
+          code = Number.parseInt(token, 10);
+        }
+      }
+    }
+
+    const firstCharMatch = body.match(/\/FirstChar\s+(\d+)/);
+    const widthsMatch = body.match(/\/Widths\s*\[([^\]]*)\]/);
+    if (firstCharMatch && widthsMatch) {
+      const firstChar = Number.parseInt(firstCharMatch[1], 10);
+      const numbers = widthsMatch[1].match(/-?\d+(?:\.\d+)?/g) ?? [];
+      numbers.forEach((value, index) => {
+        table!.widths.set(firstChar + index, Number(value));
+      });
+    }
+  }
+
+  return tables;
+}
+
+// Maps a dotless/base Arabic rasm glyph + an OpenType i'jam mark to the final Unicode letter.
+const CCMP_APPLY: Record<string, Record<string, string>> = {
+  "\u0649": {
+    arDotBelowCCMP: "\u0628",
+    arTwoBelowCCMP: "\u064A",
+    arDotAboveCCMP: "\u0646",
+    arTwoAboveCCMP: "\u062A",
+    arThreeAboveCCMP: "\u062B",
+    arHamzaAboveCCMP: "\u0626",
+  },
+  "\u06BA": {
+    arDotAboveCCMP: "\u0646",
+    arDotBelowCCMP: "\u0628",
+    arTwoBelowCCMP: "\u064A",
+    arTwoAboveCCMP: "\u062A",
+    arThreeAboveCCMP: "\u062B",
+  },
+  "\u06A1": { arDotAboveCCMP: "\u0641", arTwoAboveCCMP: "\u0642" },
+  "\u062D": {
+    arDotBelowCCMP: "\u062C",
+    arDotCenterCCMP: "\u062C",
+    arDotAboveCCMP: "\u062E",
+  },
+  "\u0633": { arThreeAboveCCMP: "\u0634" },
+  "\u0635": { arDotAboveCCMP: "\u0636" },
+  "\u0637": { arDotAboveCCMP: "\u0638" },
+  "\u0639": { arDotAboveCCMP: "\u063A" },
+  "\u062F": { arDotAboveCCMP: "\u0630" },
+  "\u0631": { arDotAboveCCMP: "\u0632" },
+  "\u0627": {
+    arHamzaAboveCCMP: "\u0623",
+    arHamzaBelowCCMP: "\u0625",
+    arMaddaCCMP: "\u0622",
+  },
+  "\u0647": { arTwoAboveCCMP: "\u0629" },
+  "\u0648": { arHamzaAboveCCMP: "\u0624" },
+};
+
+const CCMP_ABOVE_MARKS = new Set([
+  "arDotAboveCCMP",
+  "arTwoAboveCCMP",
+  "arThreeAboveCCMP",
+  "arHamzaAboveCCMP",
+  "arMaddaCCMP",
+]);
+const CCMP_BELOW_MARKS = new Set([
+  "arDotBelowCCMP",
+  "arTwoBelowCCMP",
+  "arHamzaBelowCCMP",
+]);
+const RTL_MIRROR_PAIRS: Record<string, string> = {
+  "«": "»",
+  "»": "«",
+  "(": ")",
+  ")": "(",
+  "[": "]",
+  "]": "[",
+  "{": "}",
+  "}": "{",
+};
+const OP_DIACRITIC_RE = /^[\u064B-\u065F\u0670]+$/;
+const OP_LTR_RUN_RE =
+  /[A-Za-z0-9\u0660-\u0669](?:[A-Za-z0-9\u0660-\u0669._-]*[A-Za-z0-9\u0660-\u0669])?/g;
+
+interface OpListLike {
+  fnArray: ArrayLike<number>;
+  argsArray: ArrayLike<unknown>;
+}
+
+interface PdfOpGlyphElement {
+  unicode?: string;
+  originalCharCode?: number;
+  width?: number;
+  isSpace?: boolean;
+}
+
+interface OpSlot {
+  ch: string;
+  diacritic: string;
+  dotted: boolean;
+  maybeUndotted: boolean;
+  x: number;
+  glyph: OpGlyph;
+}
+
+interface OpGlyph {
+  text: string;
+  isSpace: boolean;
+  isTatweel: boolean;
+  isDiacritic: boolean;
+  x: number;
+  y: number;
+  w: number;
+  fontSize: number;
+  fontName: string;
+  fontFamily: string;
+  bold: boolean;
+  italic: boolean;
+  code: boolean;
+  slots: OpSlot[];
+}
+
+interface OpMark {
+  x: number;
+  y: number;
+  mark: string;
+}
+
+interface OpRow {
+  y: number;
+  fontSize: number;
+  glyphs: OpGlyph[];
+  spaces: OpGlyph[];
+  marks: OpMark[];
+  slots: OpSlot[];
+  isRtl: boolean;
+}
+
+function mulMatrix(m1: number[], m2: number[]): number[] {
+  return [
+    m1[0] * m2[0] + m1[2] * m2[1],
+    m1[1] * m2[0] + m1[3] * m2[1],
+    m1[0] * m2[2] + m1[2] * m2[3],
+    m1[1] * m2[2] + m1[3] * m2[3],
+    m1[0] * m2[4] + m1[2] * m2[5] + m1[4],
+    m1[1] * m2[4] + m1[3] * m2[5] + m1[5],
+  ];
+}
+
+function argsToMatrix(args: unknown[]): number[] {
+  const first = args[0];
+  if (ArrayBuffer.isView(first) || Array.isArray(first)) {
+    return Array.from(first as unknown as ArrayLike<number>).map(Number);
+  }
+  return args.map(Number);
+}
+
+function reverseText(text: string): string {
+  return Array.from(text).reverse().join("");
+}
+
+/**
+ * Rebuilds exact Unicode Arabic lines for pages whose fonts expose glyph names via
+ * /Encoding /Differences (including OpenType CCMP i'jam marks). Returns null when the page
+ * does not use such fonts so the standard getTextContent() path can be used.
+ */
+export function extractPageItemsFromOperatorList(
+  page: PDFPageProxy,
+  opList: OpListLike,
+  styles: Record<string, { fontFamily?: string } | undefined>,
+  fontTables: Map<string, PdfFontGlyphTable>,
+  ops: Record<string, number>
+): RawTextItem[] | null {
+  interface FontInfo {
+    table: PdfFontGlyphTable | null;
+    isType3: boolean;
+    bold: boolean;
+    italic: boolean;
+    code: boolean;
+    fontFamily: string;
+  }
+  const fontInfoCache = new Map<string, FontInfo>();
+  const getFontInfo = (fontName: string): FontInfo => {
+    const cached = fontInfoCache.get(fontName);
+    if (cached) return cached;
+
+    let commonObj: Record<string, unknown> | null = null;
+    try {
+      if (fontName && page.commonObjs.has(fontName)) {
+        const candidate = page.commonObjs.get(fontName);
+        if (candidate && typeof candidate === "object") {
+          commonObj = candidate as Record<string, unknown>;
+        }
+      }
+    } catch {
+      commonObj = null;
+    }
+
+    const name =
+      commonObj && typeof commonObj.name === "string" ? commonObj.name : "";
+    const meta = inferFontStyles(
+      fontName,
+      styles[fontName]?.fontFamily,
+      commonObj
+    );
+    const info: FontInfo = {
+      table: name ? fontTables.get(name) ?? null : null,
+      isType3: Boolean(commonObj && commonObj.type === "Type3"),
+      bold: meta.bold,
+      italic: meta.italic,
+      code: meta.code,
+      fontFamily: meta.fontFamily,
+    };
+    fontInfoCache.set(fontName, info);
+    return info;
+  };
+
+  // Only take this path when the page actually uses a font with Arabic glyph-name tables.
+  let usesArabicTables = false;
+  for (let i = 0; i < opList.fnArray.length; i += 1) {
+    if (opList.fnArray[i] !== ops.setFont) continue;
+    const args = opList.argsArray[i] as unknown[];
+    const info = getFontInfo(String(args[0] ?? ""));
+    if (info.table?.hasArabicOpenTypeGlyphs) {
+      usesArabicTables = true;
+      break;
+    }
+  }
+  if (!usesArabicTables) return null;
+
+  // --- Replay PDF graphics/text state to get exact glyph positions ---
+  let ctm = [1, 0, 0, 1, 0, 0];
+  let tm = [1, 0, 0, 1, 0, 0];
+  let tlm = [1, 0, 0, 1, 0, 0];
+  let fontName = "";
+  let fontSize = 12;
+  let charSpacing = 0;
+  let wordSpacing = 0;
+  let hScale = 1;
+  let leading = 0;
+  const stack: Array<{
+    ctm: number[];
+    charSpacing: number;
+    wordSpacing: number;
+    hScale: number;
+    leading: number;
+    fontName: string;
+    fontSize: number;
+  }> = [];
+
+  const glyphs: OpGlyph[] = [];
+  const marks: OpMark[] = [];
+
+  for (let i = 0; i < opList.fnArray.length; i += 1) {
+    const fn = opList.fnArray[i];
+    const args = (opList.argsArray[i] ?? []) as unknown[];
+
+    if (fn === ops.save) {
+      stack.push({
+        ctm: [...ctm],
+        charSpacing,
+        wordSpacing,
+        hScale,
+        leading,
+        fontName,
+        fontSize,
+      });
+    } else if (fn === ops.restore) {
+      const s = stack.pop();
+      if (s) {
+        ctm = s.ctm;
+        charSpacing = s.charSpacing;
+        wordSpacing = s.wordSpacing;
+        hScale = s.hScale;
+        leading = s.leading;
+        fontName = s.fontName;
+        fontSize = s.fontSize;
+      }
+    } else if (fn === ops.transform) {
+      ctm = mulMatrix(ctm, argsToMatrix(args));
+    } else if (fn === ops.beginText) {
+      tm = [1, 0, 0, 1, 0, 0];
+      tlm = [1, 0, 0, 1, 0, 0];
+    } else if (fn === ops.setTextMatrix) {
+      tm = argsToMatrix(args);
+      tlm = [...tm];
+    } else if (fn === ops.moveText) {
+      tlm = mulMatrix(tlm, [1, 0, 0, 1, Number(args[0]) || 0, Number(args[1]) || 0]);
+      tm = [...tlm];
+    } else if (fn === ops.setLeadingMoveText) {
+      leading = -(Number(args[1]) || 0);
+      tlm = mulMatrix(tlm, [1, 0, 0, 1, Number(args[0]) || 0, Number(args[1]) || 0]);
+      tm = [...tlm];
+    } else if (fn === ops.nextLine) {
+      tlm = mulMatrix(tlm, [1, 0, 0, 1, 0, -leading]);
+      tm = [...tlm];
+    } else if (fn === ops.setLeading) {
+      leading = Number(args[0]) || 0;
+    } else if (fn === ops.setFont) {
+      fontName = String(args[0] ?? "");
+      fontSize = Number(args[1]) || 12;
+    } else if (fn === ops.setCharSpacing) {
+      charSpacing = Number(args[0]) || 0;
+    } else if (fn === ops.setWordSpacing) {
+      wordSpacing = Number(args[0]) || 0;
+    } else if (fn === ops.setHScale) {
+      hScale = (Number(args[0]) || 100) / 100;
+    } else if (fn === ops.showText || fn === ops.showSpacedText) {
+      const elements = (args[0] ?? []) as Array<PdfOpGlyphElement | number>;
+      const info = getFontInfo(fontName);
+      const fontScale = info.isType3 ? 1 : 0.001;
+
+      for (const el of elements) {
+        if (typeof el === "number") {
+          tm = mulMatrix(tm, [1, 0, 0, 1, -el * fontScale * fontSize * hScale, 0]);
+          continue;
+        }
+        if (!el || typeof el !== "object") continue;
+
+        const trm = mulMatrix(ctm, tm);
+        const x = trm[4];
+        const y = trm[5];
+        const effSize =
+          Math.hypot(trm[2], trm[3]) || Math.hypot(trm[0], trm[1]) || 12;
+        const code =
+          typeof el.originalCharCode === "number" ? el.originalCharCode : -1;
+
+        // Exact /Widths (1/1000 em) beat pdf.js' per-font normalized glyph width.
+        const rawWidth =
+          info.table && info.table.widths.has(code)
+            ? (info.table.widths.get(code) as number)
+            : el.width || 0;
+        const advance =
+          (rawWidth * fontScale * fontSize +
+            charSpacing +
+            (el.isSpace ? wordSpacing : 0)) *
+          hScale;
+        const end = mulMatrix(ctm, mulMatrix(tm, [1, 0, 0, 1, advance, 0]));
+        const w = Math.abs(end[4] - x);
+
+        const glyphName = info.table ? info.table.codeMap.get(code) : undefined;
+        const decoded = glyphName ? decodePdfGlyphName(glyphName) : null;
+
+        if (decoded?.type === "ccmp") {
+          marks.push({ x, y, mark: decoded.mark });
+        } else {
+          const text = decoded ? decoded.text : el.unicode || "";
+          if (text) {
+            const suffix = glyphName?.includes(".")
+              ? glyphName.split(".").slice(1).join(".")
+              : "";
+            const isTatweel = text === "\u0640";
+            const glyph: OpGlyph = {
+              text,
+              isSpace: Boolean(el.isSpace) || /^\s+$/.test(text),
+              isTatweel,
+              isDiacritic: OP_DIACRITIC_RE.test(text),
+              x,
+              y,
+              w,
+              fontSize: effSize,
+              fontName,
+              fontFamily: info.fontFamily,
+              bold: info.bold,
+              italic: info.italic,
+              code: info.code,
+              slots: [],
+            };
+            if (!isTatweel) {
+              const chars = Array.from(text);
+              glyph.slots = chars.map((ch, idx) => ({
+                ch,
+                diacritic: "",
+                dotted: false,
+                maybeUndotted:
+                  ch === "\u0649" &&
+                  idx === chars.length - 1 &&
+                  (suffix === "f" || suffix === ""),
+                x: 0,
+                glyph,
+              }));
+            }
+            glyphs.push(glyph);
+          }
+        }
+        tm = mulMatrix(tm, [1, 0, 0, 1, advance, 0]);
+      }
+    }
+  }
+
+  // --- Group base glyphs into rows ---
+  const baseGlyphs = glyphs
+    .filter((g) => !g.isSpace && !g.isDiacritic)
+    .sort((a, b) => b.y - a.y || b.x - a.x);
+  const diacritics = glyphs.filter((g) => g.isDiacritic);
+
+  const rows: OpRow[] = [];
+  for (const g of baseGlyphs) {
+    let row = rows.find(
+      (r) => Math.abs(r.y - g.y) <= Math.max(4, g.fontSize * 0.35)
+    );
+    if (!row) {
+      row = {
+        y: g.y,
+        fontSize: g.fontSize,
+        glyphs: [],
+        spaces: [],
+        marks: [],
+        slots: [],
+        isRtl: false,
+      };
+      rows.push(row);
+    }
+    row.glyphs.push(g);
+  }
+  if (rows.length === 0) return [];
+
+  for (const space of glyphs.filter((g) => g.isSpace)) {
+    const row = rows.find(
+      (r) => Math.abs(r.y - space.y) <= Math.max(4, space.fontSize * 0.35)
+    );
+    row?.spaces.push(space);
+  }
+
+  for (const row of rows) {
+    let arabic = 0;
+    let latin = 0;
+    for (const g of row.glyphs) {
+      arabic += countMatches(g.text, ARABIC_LETTER_RE);
+      latin += countMatches(g.text, LTR_LETTER_RE);
+    }
+    row.isRtl = arabic > 0 && arabic >= latin;
+
+    row.glyphs.sort((a, b) =>
+      row.isRtl
+        ? b.x + b.w / 2 - (a.x + a.w / 2)
+        : a.x + a.w / 2 - (b.x + b.w / 2)
+    );
+
+    for (const g of row.glyphs) {
+      const n = Math.max(1, g.slots.length);
+      g.slots.forEach((slot, k) => {
+        const frac = (k + 0.5) / n;
+        slot.x = row.isRtl ? g.x + g.w * (1 - frac) : g.x + g.w * frac;
+        row.slots.push(slot);
+      });
+    }
+  }
+
+  // --- Attach zero-width diacritics (tanween, shadda, ...) to the nearest base slot ---
+  for (const d of diacritics) {
+    const belowBaseline = /[\u064D\u0650]/.test(d.text);
+    let bestRow: OpRow | null = null;
+    let bestDy = Infinity;
+    for (const row of rows) {
+      const dy = d.y - row.y;
+      const fs = row.fontSize || 15;
+      if (belowBaseline && (dy > fs * 0.4 || dy < -fs * 0.8)) continue;
+      if (!belowBaseline && (dy < -fs * 0.25 || dy > fs * 1.0)) continue;
+      if (Math.abs(dy) < bestDy) {
+        bestDy = Math.abs(dy);
+        bestRow = row;
+      }
+    }
+    if (!bestRow) continue;
+
+    let bestSlot: OpSlot | null = null;
+    let bestDx = Infinity;
+    for (const slot of bestRow.slots) {
+      const dx = Math.abs(slot.x - d.x);
+      if (dx < bestDx) {
+        bestDx = dx;
+        bestSlot = slot;
+      }
+    }
+    if (bestSlot && bestDx <= 18) {
+      bestSlot.diacritic += d.text;
+    }
+  }
+
+  // --- Assign each i'jam/hamza CCMP mark to its row ---
+  for (const m of marks) {
+    const isAbove = CCMP_ABOVE_MARKS.has(m.mark);
+    const isBelow = CCMP_BELOW_MARKS.has(m.mark);
+    let bestRow: OpRow | null = null;
+    let bestDist = Infinity;
+    for (const row of rows) {
+      const dy = m.y - row.y;
+      const fs = row.fontSize || 15;
+      if (isAbove && (dy < -fs * 0.25 || dy > fs * 1.1)) continue;
+      if (isBelow && (dy > fs * 0.45 || dy < -fs * 0.85)) continue;
+      if (!isAbove && !isBelow && Math.abs(dy) > fs * 0.7) continue;
+      if (Math.abs(dy) < bestDist) {
+        bestDist = Math.abs(dy);
+        bestRow = row;
+      }
+    }
+    bestRow?.marks.push(m);
+  }
+
+  // --- Compose marks onto base letters (most constrained marks first) ---
+  for (const row of rows) {
+    const candidates = row.marks.map((m) => {
+      const isHamza = m.mark.includes("Hamza") || m.mark.includes("Madda");
+      const options: Array<{ slot: OpSlot; score: number }> = [];
+      for (const slot of row.slots) {
+        const table = CCMP_APPLY[slot.ch];
+        if (!table || !table[m.mark]) continue;
+        const dx = Math.abs(slot.x - m.x);
+        if (dx > 24) continue;
+        const inside =
+          m.x >= slot.glyph.x - 3.5 && m.x <= slot.glyph.x + slot.glyph.w + 3.5;
+
+        let penalty: number;
+        if (isHamza) {
+          penalty = slot.ch === "\u0627" ? 0 : slot.ch === "\u0649" ? 2 : 4;
+        } else if (slot.ch === "\u06BA" || slot.ch === "\u06A1") {
+          penalty = 0;
+        } else if (slot.ch === "\u0649") {
+          // A final/isolated "\u0649" can legitimately stay undotted (يحظى, على, إلى).
+          penalty = slot.maybeUndotted ? 3 : 0;
+        } else {
+          penalty = 4;
+        }
+        options.push({ slot, score: dx + (inside ? 0 : 100) + penalty });
+      }
+      options.sort((a, b) => a.score - b.score);
+      return { m, options };
+    });
+
+    candidates.sort((a, b) => {
+      const aCount = a.options.filter((o) => o.score < 50).length || a.options.length;
+      const bCount = b.options.filter((o) => o.score < 50).length || b.options.length;
+      if (aCount !== bCount) return aCount - bCount;
+      return (a.options[0]?.score ?? 999) - (b.options[0]?.score ?? 999);
+    });
+
+    for (const { m, options } of candidates) {
+      const chosen = options.find((o) => !o.slot.dotted);
+      if (chosen) {
+        chosen.slot.ch = CCMP_APPLY[chosen.slot.ch][m.mark];
+        chosen.slot.dotted = true;
+      }
+    }
+  }
+
+  // --- Rebuild logical text runs per row and emit RawTextItems ---
+  const items: RawTextItem[] = [];
+  const orderedRows = [...rows].sort((a, b) => b.y - a.y);
+
+  for (const row of orderedRows) {
+    interface Token {
+      text: string;
+      left: number;
+      right: number;
+      isSpace: boolean;
+      key: string;
+      glyph: OpGlyph | null;
+    }
+    const tokens: Token[] = [];
+    const hasExplicitSpaces = row.spaces.length > 0;
+    const gapThreshold = row.fontSize * (hasExplicitSpaces ? 0.45 : 0.2);
+    let prevEdge: number | null = null;
+
+    for (const g of row.glyphs) {
+      const curLeft = g.x;
+      const curRight = g.x + g.w;
+
+      if (prevEdge !== null) {
+        const gap = row.isRtl ? prevEdge - curRight : curLeft - prevEdge;
+        const lo = row.isRtl ? curRight - 1.5 : prevEdge - 1.5;
+        const hi = row.isRtl ? prevEdge + 1.5 : curLeft + 1.5;
+        const spaceInGap = row.spaces.some((sp) => {
+          const center = sp.x + sp.w / 2;
+          return center >= lo && center <= hi;
+        });
+        if (spaceInGap || gap > gapThreshold) {
+          tokens.push({
+            text: " ",
+            left: curLeft,
+            right: curRight,
+            isSpace: true,
+            key: "",
+            glyph: null,
+          });
+        }
+      }
+
+      if (!g.isTatweel) {
+        const text = g.slots
+          .map((slot) => {
+            const ch = row.isRtl ? RTL_MIRROR_PAIRS[slot.ch] ?? slot.ch : slot.ch;
+            return ch + slot.diacritic;
+          })
+          .join("");
+        tokens.push({
+          text,
+          left: curLeft,
+          right: curRight,
+          isSpace: false,
+          key: `${g.bold ? 1 : 0}${g.italic ? 1 : 0}${g.code ? 1 : 0}`,
+          glyph: g,
+        });
+      }
+      prevEdge = row.isRtl ? curLeft : curRight;
+    }
+
+    // Group consecutive tokens that share inline styling into runs.
+    interface Run {
+      key: string;
+      text: string;
+      left: number;
+      right: number;
+      glyph: OpGlyph;
+    }
+    const runs: Run[] = [];
+    for (const token of tokens) {
+      const current = runs[runs.length - 1];
+      if (token.isSpace) {
+        if (current) current.text += " ";
+        continue;
+      }
+      if (current && current.key === token.key) {
+        current.text += token.text;
+        current.left = Math.min(current.left, token.left);
+        current.right = Math.max(current.right, token.right);
+      } else {
+        runs.push({
+          key: token.key,
+          text: token.text,
+          left: token.left,
+          right: token.right,
+          glyph: token.glyph as OpGlyph,
+        });
+      }
+    }
+
+    runs.forEach((run, runIndex) => {
+      let text = run.text;
+      if (row.isRtl) {
+        // Latin words / digits were visually sorted right-to-left; restore LTR reading order.
+        text = text.replace(OP_LTR_RUN_RE, (m) => reverseText(m));
+      }
+      text = text.replace(/\u06BA/g, "\u0646").replace(/\u06A1/g, "\u0641");
+      const trimmed = text.replace(/\s+/g, " ").trim();
+      if (!trimmed) return;
+
+      items.push({
+        str: trimmed,
+        x: run.left,
+        y: row.y,
+        width: Math.max(1, run.right - run.left),
+        height: row.fontSize,
+        fontSize: row.fontSize,
+        fontName: run.glyph.fontName,
+        fontFamily: run.glyph.fontFamily,
+        isBold: run.glyph.bold,
+        isItalic: run.glyph.italic,
+        isCode: run.glyph.code,
+        hasEOL: runIndex === runs.length - 1,
+        dir: row.isRtl ? "rtl" : "ltr",
+      });
+    });
+  }
+
+  return items;
+}
+
 /**
  * Extracts text geometry, rich font metadata (bold/italic/monospace), Arabic/RTL
  * direction, text quality report, and Page 1 cover image from a PDF File.
@@ -2671,6 +3448,13 @@ export async function extractPdfDocument(
   pdfjs.GlobalWorkerOptions.workerSrc = "/pdf.worker.min.mjs";
 
   const arrayBuffer = await file.arrayBuffer();
+  // Parse font glyph-name/width tables BEFORE pdf.js takes ownership of the buffer.
+  let fontTables = new Map<string, PdfFontGlyphTable>();
+  try {
+    fontTables = parsePdfFontGlyphTables(new Uint8Array(arrayBuffer));
+  } catch {
+    fontTables = new Map();
+  }
   const loadingTask = pdfjs.getDocument({
     data: new Uint8Array(arrayBuffer),
     cMapUrl: "/cmaps/",
@@ -2715,16 +3499,35 @@ export async function extractPdfDocument(
       const page = await pdf.getPage(pageNumber);
       const viewport = page.getViewport({ scale: 1 });
       // Resolve embedded font descriptors (FreeSerifBold, FreeSerifItalic, etc.) into page.commonObjs.
+      let opList: Awaited<ReturnType<PDFPageProxy["getOperatorList"]>> | null =
+        null;
       try {
-        await page.getOperatorList();
+        opList = await page.getOperatorList();
       } catch {
         // Non-fatal: fall back to textContent.styles + fontName heuristics.
+        opList = null;
       }
       const textContent = await page.getTextContent();
       const styles = textContent.styles ?? {};
 
-      const items: RawTextItem[] = [];
-      for (const rawItem of textContent.items) {
+      // Lossless path for Arabic fonts whose ligatures/marks lack /ToUnicode entries.
+      let opItems: RawTextItem[] | null = null;
+      if (opList && fontTables.size > 0) {
+        try {
+          opItems = extractPageItemsFromOperatorList(
+            page,
+            opList,
+            styles,
+            fontTables,
+            pdfjs.OPS as unknown as Record<string, number>
+          );
+        } catch {
+          opItems = null;
+        }
+      }
+
+      const items: RawTextItem[] = opItems ? [...opItems] : [];
+      for (const rawItem of opItems ? [] : textContent.items) {
         if (!("str" in rawItem)) continue;
         const transform = Array.isArray(rawItem.transform)
           ? rawItem.transform

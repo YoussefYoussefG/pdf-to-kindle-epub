@@ -3,10 +3,12 @@ import {
   analyzeTextQuality,
   binarizeImageDataPixels,
   buildKindleEpubZip,
+  decodePdfGlyphName,
   escapeXml,
   inferFontStyles,
   mergeAdjacentSpans,
   normalizeArabicText,
+  parsePdfFontGlyphTables,
   processPdfToChapters,
   renderSpansToXhtml,
   splitPageIntoColumns,
@@ -424,5 +426,77 @@ describe("Arabic NFKC normalization, Bidi isolation, quality guard, and OCR bina
     expect(report.status).toBe("ok");
     expect(report.reasonCode).toBe("ok");
     expect(report.corruptedPages).toEqual([]);
+  });
+});
+
+describe("PDF /Differences glyph-name decoding (Apple Pages / AdobeNaskh Arabic exports)", () => {
+  it("decodes Adobe glyph names, ligatures, and i'jam CCMP marks", () => {
+    expect(decodePdfGlyphName("uni062A")).toEqual({ type: "text", text: "\u062A" });
+    expect(decodePdfGlyphName("uni0644.i")).toEqual({ type: "text", text: "\u0644" });
+    expect(decodePdfGlyphName("u06440627")).toEqual({ type: "text", text: "\u0644\u0627" });
+    expect(decodePdfGlyphName("u064906BA.f")).toEqual({ type: "text", text: "\u0649\u06BA" });
+    expect(decodePdfGlyphName("period.ar")).toEqual({ type: "text", text: "." });
+    expect(decodePdfGlyphName("arDotAboveCCMP")).toEqual({ type: "ccmp", mark: "arDotAboveCCMP" });
+    expect(decodePdfGlyphName("space")).toBeNull();
+  });
+
+  it("parses /Differences and /Widths from raw PDF font dictionaries", () => {
+    const pdfText = [
+      "%PDF-1.4",
+      "21 0 obj",
+      "<< /Type /Font /Subtype /Type1 /BaseFont /AAAAAE+AdobeNaskh-Medium",
+      "/Encoding << /Type /Encoding /Differences [ 33 /uni062A /uni062F.f /uni0640 /arDotAboveCCMP /u06440627 ] >>",
+      "/FirstChar 33 /LastChar 37 /Widths [ 742 399 166 0 711 ] >>",
+      "endobj",
+      "22 0 obj",
+      "<< /Type /Font /Subtype /TrueType /BaseFont /AAAAAB+Muna /FirstChar 32 /LastChar 33 /Widths [ 253 338 ] >>",
+      "endobj",
+    ].join("\n");
+
+    const tables = parsePdfFontGlyphTables(new TextEncoder().encode(pdfText));
+    const naskh = tables.get("AAAAAE+AdobeNaskh-Medium");
+    expect(naskh?.hasArabicOpenTypeGlyphs).toBe(true);
+    expect(naskh?.codeMap.get(33)).toBe("uni062A");
+    expect(naskh?.codeMap.get(36)).toBe("arDotAboveCCMP");
+    expect(naskh?.codeMap.get(37)).toBe("u06440627");
+    expect(naskh?.widths.get(33)).toBe(742);
+    expect(naskh?.widths.get(37)).toBe(711);
+
+    const muna = tables.get("AAAAAB+Muna");
+    expect(muna?.hasArabicOpenTypeGlyphs).toBe(false);
+    expect(muna?.widths.get(32)).toBe(253);
+  });
+
+  it("flags Apple Pages MacRoman/C1 symbols glued into Arabic words as corrupted (triggers OCR fallback)", () => {
+    const page: ExtractedPage = {
+      pageNumber: 1,
+      width: 380,
+      height: 595,
+      items: [
+        makeItem({ str: "وHدتــه عــام ألــف وتــسعمئة وواحــد وأربعــة", y: 500, dir: "rtl" }),
+        makeItem({ str: "ا[ـفكر والـ\u0099ـناقد الأدبــي رولان جــاكار", y: 474, dir: "rtl" }),
+        makeItem({ str: "بـديـ\u0099 عـ\u009Cانـيًا لمحــاكم التفتيــش القديمــة", y: 448, dir: "rtl" }),
+        makeItem({ str: "أ\u00A7ـيـاج إ\u00B0 جانب حضورها الفاعل داخل", y: 422, dir: "rtl" }),
+      ],
+    };
+
+    const report = analyzeTextQuality([page]);
+    expect(report.status).toBe("corrupted_encoding");
+    expect(report.reasonCode).toBe("arabic_ligature_ascii_collision");
+  });
+
+  it("does NOT flag clean Arabic prose that uses [1]-style citations", () => {
+    const page: ExtractedPage = {
+      pageNumber: 1,
+      width: 380,
+      height: 595,
+      items: [
+        makeItem({ str: "كما ذكر الباحث [1] في دراسته الأولى عن الفلسفة القارية", y: 500, dir: "rtl" }),
+        makeItem({ str: "وأكدت النتائج اللاحقة [2] ما ورد في المراجع السابقة [3] بوضوح", y: 474, dir: "rtl" }),
+      ],
+    };
+
+    const report = analyzeTextQuality([page]);
+    expect(report.status).toBe("ok");
   });
 });
