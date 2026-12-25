@@ -11,8 +11,13 @@ import {
   RotateCcw,
   X,
 } from "lucide-react";
-import { LANGUAGE_OPTIONS, SEND_TO_KINDLE_URL } from "@/lib/config";
 import {
+  LANGUAGE_OPTIONS,
+  MAX_BATCH_PDFS,
+  SEND_TO_KINDLE_URL,
+} from "@/lib/config";
+import {
+  createBatchLimitWarning,
   validateAndExpandInputs,
   type FileValidationWarning,
   type UiLocale,
@@ -47,11 +52,16 @@ export function PdfToEpubApp() {
   const processingRef = useRef(false);
 
   const queueRef = useRef<BookJob[]>([]);
+  const jobCountRef = useRef(0);
 
   const [locale, setLocale] = useState<UiLocale>("en");
   const strings = useMemo(() => getUiStrings(locale), [locale]);
 
   const [jobs, setJobs] = useState<BookJob[]>([]);
+
+  useEffect(() => {
+    jobCountRef.current = jobs.length;
+  }, [jobs.length]);
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
   const [warnings, setWarnings] = useState<FileValidationWarning[]>([]);
   const [isValidating, setIsValidating] = useState(false);
@@ -173,24 +183,42 @@ export function PdfToEpubApp() {
         }
 
         if (acceptedFiles.length > 0) {
-          const newJobs: BookJob[] = acceptedFiles.map((item) => ({
-            id: item.id,
-            file: item.file,
-            sourceZip: item.sourceZip,
-            status: "queued",
-            progress: null,
-            extractedData: null,
-            title: item.file.name.replace(/\.pdf$/i, ""),
-            author: "",
-            language: "en",
-            error: null,
-          }));
+          const remainingSlots = Math.max(0, MAX_BATCH_PDFS - jobCountRef.current);
+          const toAdd = acceptedFiles.slice(0, remainingSlots);
+          const skipped = acceptedFiles.slice(remainingSlots);
 
-          setJobs((prev) => [...prev, ...newJobs]);
-          queueRef.current.push(...newJobs);
-          setSelectedJobId((prev) => prev ?? newJobs[0].id);
-          setConversionComplete(false);
-          void drainQueue();
+          if (skipped.length > 0) {
+            setWarnings((prev) => [
+              createBatchLimitWarning(
+                skipped.map((item) => item.file.name),
+                MAX_BATCH_PDFS,
+                locale
+              ),
+              ...prev,
+            ]);
+          }
+
+          if (toAdd.length > 0) {
+            const newJobs: BookJob[] = toAdd.map((item) => ({
+              id: item.id,
+              file: item.file,
+              sourceZip: item.sourceZip,
+              status: "queued",
+              progress: null,
+              extractedData: null,
+              title: item.file.name.replace(/\.pdf$/i, ""),
+              author: "",
+              language: "en",
+              error: null,
+            }));
+
+            jobCountRef.current += newJobs.length;
+            setJobs((prev) => [...prev, ...newJobs]);
+            queueRef.current.push(...newJobs);
+            setSelectedJobId((prev) => prev ?? newJobs[0].id);
+            setConversionComplete(false);
+            void drainQueue();
+          }
         }
       } finally {
         setIsValidating(false);
@@ -257,6 +285,7 @@ export function PdfToEpubApp() {
     queueRef.current = queueRef.current.filter((j) => j.id !== jobId);
     setJobs((prev) => {
       const remaining = prev.filter((j) => j.id !== jobId);
+      jobCountRef.current = remaining.length;
       if (selectedJobId === jobId) {
         setSelectedJobId(remaining[0]?.id ?? null);
       }
@@ -271,6 +300,7 @@ export function PdfToEpubApp() {
 
   const handleClearAll = () => {
     queueRef.current = [];
+    jobCountRef.current = 0;
     setJobs([]);
     setSelectedJobId(null);
     setCustomCovers({});
@@ -311,12 +341,12 @@ export function PdfToEpubApp() {
     window.setTimeout(() => URL.revokeObjectURL(url), 5000);
   };
 
-  const handleDownloadSingle = async () => {
+  const handleDownloadJob = async (jobId: string) => {
+    const job = jobs.find((j) => j.id === jobId);
     if (
-      !selectedJob ||
-      !selectedJob.extractedData ||
-      !processedSelectedBook ||
-      selectedJob.extractedData.textQuality.status !== "ok" ||
+      !job ||
+      !job.extractedData ||
+      job.extractedData.textQuality.status !== "ok" ||
       isBuildingSingle
     ) {
       return;
@@ -325,16 +355,20 @@ export function PdfToEpubApp() {
     setExportError(null);
     setIsBuildingSingle(true);
     try {
+      const book = processPdfToChapters(job.extractedData, options, job.title);
+      const cover = options.includeCover
+        ? customCovers[job.id] ?? job.extractedData.extractedCover ?? null
+        : null;
       const blob = await buildKindleEpubBlob(
-        processedSelectedBook,
+        book,
         {
-          title: selectedJob.title.trim() || "Untitled Book",
-          author: selectedJob.author.trim() || "Unknown Author",
-          language: selectedJob.language,
+          title: job.title.trim() || "Untitled Book",
+          author: job.author.trim() || "Unknown Author",
+          language: job.language,
         },
-        activeCover
+        cover
       );
-      triggerBlobDownload(blob, sanitizeDownloadFilename(selectedJob.title));
+      triggerBlobDownload(blob, sanitizeDownloadFilename(job.title));
       setConversionComplete(true);
     } catch (err) {
       setExportError(
@@ -343,6 +377,11 @@ export function PdfToEpubApp() {
     } finally {
       setIsBuildingSingle(false);
     }
+  };
+
+  const handleDownloadSingle = async () => {
+    if (!selectedJob) return;
+    await handleDownloadJob(selectedJob.id);
   };
 
   const handleDownloadAllZip = async () => {
@@ -476,6 +515,7 @@ export function PdfToEpubApp() {
               jobs={jobs}
               selectedJobId={selectedJob?.id ?? null}
               onSelectJob={setSelectedJobId}
+              onDownloadJob={handleDownloadJob}
               onRemoveJob={handleRemoveJob}
               onAddFiles={handleFilesSelect}
               onClearAll={handleClearAll}
@@ -718,58 +758,103 @@ export function PdfToEpubApp() {
 
                     {/* Download actions + Send to Kindle handoff */}
                     <div className="space-y-3">
-                      <button
-                        type="button"
-                        onClick={handleDownloadSingle}
-                        disabled={isBuildingSingle || selectedIsUnreadable}
-                        className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-xl bg-[#9A3412] px-5 py-3.5 text-sm font-semibold text-white shadow-sm transition-colors hover:bg-[#7C2D12] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#9A3412]/50 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-55 dark:bg-[#C2410C] dark:hover:bg-[#9A3412]"
-                      >
-                        {isBuildingSingle ? (
-                          <>
-                            <Loader2 className="h-4 w-4 animate-spin" />
-                            {strings.packagingSingle}
-                          </>
-                        ) : conversionComplete && !selectedIsUnreadable ? (
-                          <>
-                            <CheckCircle2 className="h-4 w-4" />
-                            {strings.downloadSingle}
-                          </>
-                        ) : (
-                          <>
-                            <Download className="h-4 w-4" />
-                            {strings.downloadSingle}
-                          </>
-                        )}
-                      </button>
+                      {jobs.length > 1 ? (
+                        <>
+                          <button
+                            type="button"
+                            onClick={handleDownloadAllZip}
+                            disabled={
+                              batchProgress !== null ||
+                              jobs.some(
+                                (j) =>
+                                  j.status === "queued" ||
+                                  j.status === "processing"
+                              ) ||
+                              readyValidJobs.length === 0
+                            }
+                            className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-xl bg-[#9A3412] px-5 py-3.5 text-sm font-semibold text-white shadow-sm transition-colors hover:bg-[#7C2D12] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#9A3412]/50 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-55 dark:bg-[#C2410C] dark:hover:bg-[#9A3412]"
+                          >
+                            {batchProgress ? (
+                              <>
+                                <Loader2 className="h-4 w-4 animate-spin" />
+                                {strings.packagingAllZip(
+                                  batchProgress.current,
+                                  batchProgress.total
+                                )}
+                              </>
+                            ) : jobs.some(
+                                (j) =>
+                                  j.status === "queued" ||
+                                  j.status === "processing"
+                              ) ? (
+                              <>
+                                <Loader2 className="h-4 w-4 animate-spin" />
+                                {strings.waitingForBatchZip(
+                                  jobs.filter(
+                                    (j) =>
+                                      j.status === "ready" ||
+                                      j.status === "error"
+                                  ).length,
+                                  jobs.length
+                                )}
+                              </>
+                            ) : (
+                              <>
+                                <FolderArchive className="h-4 w-4" />
+                                {strings.downloadAllZip(readyValidJobs.length)}
+                              </>
+                            )}
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={handleDownloadSingle}
+                            disabled={isBuildingSingle || selectedIsUnreadable}
+                            className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-xl border border-[#9A3412]/30 bg-white px-5 py-3 text-sm font-semibold text-[#9A3412] shadow-xs transition-colors hover:bg-[#FBF1EA] disabled:cursor-not-allowed disabled:opacity-55 dark:border-[#EA580C]/40 dark:bg-[#1E1B18] dark:text-[#FDBA74] dark:hover:bg-[#261B15]"
+                          >
+                            {isBuildingSingle ? (
+                              <>
+                                <Loader2 className="h-4 w-4 animate-spin" />
+                                {strings.packagingSingle}
+                              </>
+                            ) : (
+                              <>
+                                <Download className="h-4 w-4" />
+                                {strings.downloadSelected}
+                              </>
+                            )}
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={handleDownloadSingle}
+                          disabled={isBuildingSingle || selectedIsUnreadable}
+                          className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-xl bg-[#9A3412] px-5 py-3.5 text-sm font-semibold text-white shadow-sm transition-colors hover:bg-[#7C2D12] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#9A3412]/50 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-55 dark:bg-[#C2410C] dark:hover:bg-[#9A3412]"
+                        >
+                          {isBuildingSingle ? (
+                            <>
+                              <Loader2 className="h-4 w-4 animate-spin" />
+                              {strings.packagingSingle}
+                            </>
+                          ) : conversionComplete && !selectedIsUnreadable ? (
+                            <>
+                              <CheckCircle2 className="h-4 w-4" />
+                              {strings.downloadSingle}
+                            </>
+                          ) : (
+                            <>
+                              <Download className="h-4 w-4" />
+                              {strings.downloadSingle}
+                            </>
+                          )}
+                        </button>
+                      )}
 
                       {selectedIsUnreadable && (
                         <p className="text-center text-xs text-amber-800 dark:text-amber-300">
                           {strings.downloadBlockedHint}
                         </p>
-                      )}
-
-                      {jobs.length > 1 && readyValidJobs.length > 1 && (
-                        <button
-                          type="button"
-                          onClick={handleDownloadAllZip}
-                          disabled={batchProgress !== null}
-                          className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-xl border border-[#9A3412]/30 bg-white px-5 py-3 text-sm font-semibold text-[#9A3412] shadow-xs transition-colors hover:bg-[#FBF1EA] disabled:cursor-not-allowed disabled:opacity-60 dark:border-[#EA580C]/40 dark:bg-[#1E1B18] dark:text-[#FDBA74] dark:hover:bg-[#261B15]"
-                        >
-                          {batchProgress ? (
-                            <>
-                              <Loader2 className="h-4 w-4 animate-spin" />
-                              {strings.packagingAllZip(
-                                batchProgress.current,
-                                batchProgress.total
-                              )}
-                            </>
-                          ) : (
-                            <>
-                              <FolderArchive className="h-4 w-4" />
-                              {strings.downloadAllZip(readyValidJobs.length)}
-                            </>
-                          )}
-                        </button>
                       )}
 
                       {jobs.length > 1 && unreadableCount > 0 && (

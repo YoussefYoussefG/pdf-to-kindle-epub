@@ -4,12 +4,14 @@ import { useRef } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
+  Download,
   FileText,
   Loader2,
   Plus,
   RotateCcw,
   X,
 } from "lucide-react";
+import { MAX_BATCH_PDFS } from "@/lib/config";
 import {
   formatFileSize,
   type ExtractedPdfData,
@@ -34,6 +36,7 @@ interface BatchQueueProps {
   jobs: BookJob[];
   selectedJobId: string | null;
   onSelectJob: (id: string) => void;
+  onDownloadJob: (id: string) => void;
   onRemoveJob: (id: string) => void;
   onAddFiles: (files: File[]) => void;
   onClearAll: () => void;
@@ -44,6 +47,7 @@ export function BatchQueue({
   jobs,
   selectedJobId,
   onSelectJob,
+  onDownloadJob,
   onRemoveJob,
   onAddFiles,
   onClearAll,
@@ -65,6 +69,9 @@ export function BatchQueue({
   const anyProcessing = jobs.some(
     (j) => j.status === "queued" || j.status === "processing"
   );
+  const isQueueFull = jobs.length >= MAX_BATCH_PDFS;
+  const overallPercent =
+    jobs.length > 0 ? Math.round((completedCount / jobs.length) * 100) : 0;
 
   return (
     <div className="rounded-2xl border border-[#E5DDD0] bg-white p-4 shadow-xs transition-colors dark:border-[#332E29] dark:bg-[#1E1B18]">
@@ -91,7 +98,9 @@ export function BatchQueue({
                 </p>
                 {singleJob.extractedData && (
                   <span className="inline-flex items-center rounded-full bg-[#F3EDE2] px-2 py-0.5 text-[10px] font-semibold text-[#57534E] uppercase dark:bg-[#282420] dark:text-[#D6CEC2]">
-                    {singleJob.language === "ar" ? "AR · RTL" : singleJob.language.toUpperCase()}
+                    {singleJob.language === "ar"
+                      ? "AR · RTL"
+                      : singleJob.language.toUpperCase()}
                   </span>
                 )}
                 {singleJob.sourceZip && (
@@ -141,13 +150,18 @@ export function BatchQueue({
             <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#9A3412]/10 text-[#9A3412] dark:bg-[#EA580C]/15 dark:text-[#FDBA74]">
               <FileText className="h-4 w-4" />
             </span>
-            <div>
+            <div className="flex flex-wrap items-center gap-2">
               <h2 className="text-sm font-semibold text-[#1C1917] dark:text-[#F5F0E8]">
                 {strings.queueTitle}{" "}
                 <span className="font-normal text-[#78716C] tabular-nums dark:text-[#A8A29E]">
                   ({completedCount}/{jobs.length})
                 </span>
               </h2>
+              <span className="inline-flex items-center rounded-full bg-[#F3EDE2] px-2 py-0.5 text-[10px] font-medium text-[#57534E] tabular-nums dark:bg-[#282420] dark:text-[#A8A29E]">
+                {isQueueFull
+                  ? strings.queueFullBadge(jobs.length, MAX_BATCH_PDFS)
+                  : strings.queueMaxLabel(MAX_BATCH_PDFS)}
+              </span>
             </div>
           </div>
         )}
@@ -156,7 +170,13 @@ export function BatchQueue({
           <button
             type="button"
             onClick={() => addInputRef.current?.click()}
-            className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[#E5DDD0] bg-[#FAF7F2] px-3 py-1.5 text-xs font-medium text-[#1C1917] transition-colors hover:border-[#CFC3AF] dark:border-[#332E29] dark:bg-[#282420] dark:text-[#F5F0E8] dark:hover:border-[#4A433B]"
+            disabled={isQueueFull}
+            title={
+              isQueueFull
+                ? strings.queueFullBadge(jobs.length, MAX_BATCH_PDFS)
+                : strings.addMoreButton
+            }
+            className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[#E5DDD0] bg-[#FAF7F2] px-3 py-1.5 text-xs font-medium text-[#1C1917] transition-colors hover:border-[#CFC3AF] disabled:cursor-not-allowed disabled:opacity-50 dark:border-[#332E29] dark:bg-[#282420] dark:text-[#F5F0E8] dark:hover:border-[#4A433B]"
           >
             <Plus className="h-3.5 w-3.5" />
             {strings.addMoreButton}
@@ -203,6 +223,24 @@ export function BatchQueue({
         </div>
       )}
 
+      {/* Overall batch progress bar when converting multiple PDFs */}
+      {jobs.length > 1 && anyProcessing && (
+        <div className="mt-3">
+          <div className="mb-1 flex items-center justify-between text-xs text-[#57534E] dark:text-[#A8A29E]">
+            <span>{strings.convertingBatchLabel(completedCount, jobs.length)}</span>
+            <span className="font-medium tabular-nums text-[#1C1917] dark:text-[#F5F0E8]">
+              {overallPercent}%
+            </span>
+          </div>
+          <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#EFE8DC] dark:bg-[#2E2924]">
+            <div
+              className="h-full rounded-full bg-[#9A3412] transition-all duration-200 ease-out dark:bg-[#EA580C]"
+              style={{ width: `${Math.max(5, overallPercent)}%` }}
+            />
+          </div>
+        </div>
+      )}
+
       {/* Multi-file selectable queue */}
       {jobs.length > 1 && (
         <ul className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
@@ -211,6 +249,7 @@ export function BatchQueue({
             const isUnreadable =
               job.status === "ready" &&
               job.extractedData?.textQuality.status !== "ok";
+            const canDownload = job.status === "ready" && !isUnreadable;
 
             return (
               <li
@@ -258,7 +297,9 @@ export function BatchQueue({
                         </span>
                       </>
                     )}
-                    {job.status === "queued" && <span>· {strings.waitingLabel}</span>}
+                    {job.status === "queued" && (
+                      <span>· {strings.waitingLabel}</span>
+                    )}
                     {job.status === "error" && (
                       <span className="text-red-700 dark:text-red-300">
                         · {strings.errorLabel}
@@ -283,15 +324,29 @@ export function BatchQueue({
                   )}
                 </button>
 
-                <button
-                  type="button"
-                  onClick={() => onRemoveJob(job.id)}
-                  disabled={job.status === "processing"}
-                  aria-label={strings.removeFileLabel}
-                  className="shrink-0 cursor-pointer rounded-md p-1 text-[#8A8178] opacity-70 transition-colors hover:bg-[#EFE8DC] hover:text-[#1C1917] hover:opacity-100 disabled:cursor-not-allowed disabled:opacity-30 dark:hover:bg-[#2E2924] dark:hover:text-[#F5F0E8]"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
+                <div className="flex shrink-0 items-center gap-0.5">
+                  {canDownload && (
+                    <button
+                      type="button"
+                      onClick={() => onDownloadJob(job.id)}
+                      aria-label={strings.downloadThisEpub}
+                      title={strings.downloadThisEpub}
+                      className="cursor-pointer rounded-md p-1 text-[#9A3412] transition-colors hover:bg-[#9A3412]/10 dark:text-[#FDBA74] dark:hover:bg-[#EA580C]/20"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => onRemoveJob(job.id)}
+                    disabled={job.status === "processing"}
+                    aria-label={strings.removeFileLabel}
+                    className="cursor-pointer rounded-md p-1 text-[#8A8178] opacity-70 transition-colors hover:bg-[#EFE8DC] hover:text-[#1C1917] hover:opacity-100 disabled:cursor-not-allowed disabled:opacity-30 dark:hover:bg-[#2E2924] dark:hover:text-[#F5F0E8]"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
               </li>
             );
           })}

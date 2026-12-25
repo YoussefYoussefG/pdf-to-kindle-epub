@@ -16,8 +16,12 @@ export interface UiStrings {
   warningHeading: string;
   dismissLabel: string;
   queueTitle: string;
+  queueMaxLabel: (max: number) => string;
+  queueFullBadge: (count: number, max: number) => string;
   addMoreButton: string;
   clearAllButton: string;
+  convertingBatchLabel: (completed: number, total: number) => string;
+  downloadThisEpub: string;
   fromZipLabel: string;
   pageLabel: string;
   pagesLabel: string;
@@ -53,8 +57,10 @@ export interface UiStrings {
   toggleCoverTitle: string;
   toggleCoverDesc: string;
   downloadSingle: string;
+  downloadSelected: string;
   packagingSingle: string;
   downloadAllZip: (n: number) => string;
+  waitingForBatchZip: (completed: number, total: number) => string;
   packagingAllZip: (current: number, total: number) => string;
   downloadBlockedHint: string;
   skippedUnreadableNote: (n: number) => string;
@@ -84,18 +90,24 @@ const EN_STRINGS: UiStrings = {
   heroTitle: "Turn any PDF into a clean Kindle book.",
   heroSubtitle:
     "Full Arabic (RTL) & English support, smart paragraph reflow, batch & ZIP folder conversion, and strict EPUB 3 packaging built for Amazon Send to Kindle and KDP — zero server uploads.",
-  dropzoneTitle: "Drop PDF files or a .zip folder here",
-  dropzoneSubtitlePrefix: "Choose one or multiple ",
-  dropzoneSubtitleMiddle: " files, or a ",
+  dropzoneTitle: "Drop up to 5 PDFs or a .zip folder here",
+  dropzoneSubtitlePrefix: "Choose up to 5 ",
+  dropzoneSubtitleMiddle: " files at once, or a ",
   dropzoneSubtitleSuffix:
     " archive containing only valid PDFs. Everything is converted locally in this tab.",
   chooseFilesButton: "Choose PDF or ZIP files",
-  dropzoneMeta: "Input: .pdf or PDF-only .zip · Output: Kindle-ready .epub 3",
+  dropzoneMeta:
+    "Input: up to 5 .pdf files or PDF-only .zip · Output: Kindle-ready .epub 3",
   warningHeading: "File refused — format requirements",
   dismissLabel: "Dismiss",
   queueTitle: "Conversion Queue",
+  queueMaxLabel: (max) => `max ${max}`,
+  queueFullBadge: (count, max) => `${count}/${max} max`,
   addMoreButton: "Add PDFs / ZIP",
   clearAllButton: "Clear all",
+  convertingBatchLabel: (completed, total) =>
+    `Converting PDFs (${completed}/${total})…`,
+  downloadThisEpub: "Download this EPUB",
   fromZipLabel: "from",
   pageLabel: "page",
   pagesLabel: "pages",
@@ -135,8 +147,11 @@ const EN_STRINGS: UiStrings = {
   toggleCoverDesc:
     "Embed Page 1 (or your custom image) using both EPUB 3 and EPUB 2 cover declarations.",
   downloadSingle: "Download Kindle EPUB",
+  downloadSelected: "Download Selected EPUB",
   packagingSingle: "Packaging Kindle EPUB 3…",
   downloadAllZip: (n) => `Download All Kindle EPUBs (${n}) as .zip`,
+  waitingForBatchZip: (completed, total) =>
+    `Extracting PDFs (${completed}/${total})…`,
   packagingAllZip: (c, t) => `Packaging EPUB ${c} of ${t}…`,
   downloadBlockedHint:
     "Export disabled to prevent garbled or hallucinated text.",
@@ -174,19 +189,24 @@ const AR_STRINGS: UiStrings = {
   heroTitle: "حوّل أي ملف PDF إلى كتاب كيندل نظيف.",
   heroSubtitle:
     "دعم كامل للغة العربية (من اليمين إلى اليسار) والإنجليزية، إعادة تدفق ذكية للفقرات، تحويل متعدد وملفات ZIP، وتغليف EPUB 3 متوافق مع Amazon Send to Kindle وKDP — بدون أي رفع إلى خوادم خارجية.",
-  dropzoneTitle: "أسقط ملفات PDF أو مجلد ‎.zip‎ هنا",
-  dropzoneSubtitlePrefix: "اختر ملف ",
-  dropzoneSubtitleMiddle: " واحداً أو أكثر، أو أرشيف ",
+  dropzoneTitle: "أسقط حتى ٥ ملفات PDF أو مجلد ‎.zip‎ هنا",
+  dropzoneSubtitlePrefix: "اختر حتى ٥ ملفات ",
+  dropzoneSubtitleMiddle: " معاً، أو أرشيف ",
   dropzoneSubtitleSuffix:
     " يحتوي فقط على ملفات PDF صالحة. يتم كل شيء محلياً في هذا المتصفح.",
   chooseFilesButton: "اختر ملفات PDF أو ZIP",
   dropzoneMeta:
-    "المدخلات: ‎.pdf‎ أو ‎.zip‎ يحتوي على PDF فقط · المخرجات: ‎.epub 3‎ لكيندل",
+    "المدخلات: حتى ٥ ملفات ‎.pdf‎ أو ‎.zip‎ يحتوي على PDF فقط · المخرجات: ‎.epub 3‎ لكيندل",
   warningHeading: "تم رفض الملف — متطلبات التنسيق",
   dismissLabel: "إغلاق",
   queueTitle: "قائمة التحويل",
+  queueMaxLabel: (max) => `الحد الأقصى ${max}`,
+  queueFullBadge: (count, max) => `${count}/${max} كحد أقصى`,
   addMoreButton: "إضافة PDF / ZIP",
   clearAllButton: "مسح الكل",
+  convertingBatchLabel: (completed, total) =>
+    `جارٍ تحويل الملفات (${completed}/${total})…`,
+  downloadThisEpub: "تنزيل هذا الكتاب EPUB",
   fromZipLabel: "من",
   pageLabel: "صفحة",
   pagesLabel: "صفحات",
@@ -226,8 +246,11 @@ const AR_STRINGS: UiStrings = {
   toggleCoverDesc:
     "تضمين الصفحة الأولى (أو صورتك المخصصة) بتعريفات EPUB 3 وEPUB 2 للغلاف.",
   downloadSingle: "تنزيل كتاب كيندل EPUB",
+  downloadSelected: "تنزيل الكتاب المحدد EPUB",
   packagingSingle: "جارٍ تجهيز ملف EPUB 3…",
   downloadAllZip: (n) => `تنزيل كل كتب EPUB (${n}) في ملف ‎.zip‎`,
+  waitingForBatchZip: (completed, total) =>
+    `جارٍ استخراج الملفات (${completed}/${total})…`,
   packagingAllZip: (c, t) => `جارٍ تجهيز الكتاب ${c} من ${t}…`,
   downloadBlockedHint: "تم إيقاف التصدير لتفادي إنتاج نص مشوّه أو غير صحيح.",
   skippedUnreadableNote: (n) =>

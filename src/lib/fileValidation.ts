@@ -14,7 +14,8 @@ export type FileWarningCode =
   | "invalid_zip_header"
   | "empty_zip"
   | "zip_contains_non_pdf"
-  | "zip_contains_invalid_pdf";
+  | "zip_contains_invalid_pdf"
+  | "batch_limit_exceeded";
 
 export interface FileValidationWarning {
   id: string;
@@ -110,6 +111,26 @@ export function hasZipMagicHeader(bytes: Uint8Array): boolean {
     (bytes[2] === 0x05 && bytes[3] === 0x06) ||
     (bytes[2] === 0x07 && bytes[3] === 0x08)
   );
+}
+
+export function createBatchLimitWarning(
+  skippedNames: string[],
+  maxCount: number,
+  locale: UiLocale = "en"
+): FileValidationWarning {
+  const notes = getFormatNotes(locale);
+  const listed = skippedNames.join(locale === "ar" ? "، " : ", ");
+  return {
+    id: generateInputId("warn"),
+    code: "batch_limit_exceeded",
+    fileName: skippedNames[0] || "batch",
+    invalidEntries: skippedNames,
+    message:
+      locale === "ar"
+        ? `الحد الأقصى للدفعة هو ${maxCount} ملفات PDF في المرة الواحدة. تم تخطي الملفات الإضافية التالية: ${listed}. قم بتنزيل الكتب الحالية أو مسح القائمة لتحويل المزيد.`
+        : `You can convert up to ${maxCount} PDFs at a time. The following extra file(s) were skipped: ${listed}. Download or remove existing files to add more.`,
+    ...notes,
+  };
 }
 
 /**

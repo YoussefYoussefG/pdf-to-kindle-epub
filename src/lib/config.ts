@@ -4,6 +4,8 @@ export const BUYMEACOFFEE_URL =
 
 export const SEND_TO_KINDLE_URL = "https://www.amazon.com/sendtokindle";
 
+export const MAX_BATCH_PDFS = 5;
+
 export interface LanguageOption {
   code: string;
   label: string;
