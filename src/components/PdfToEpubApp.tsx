@@ -1,15 +1,25 @@
 "use client";
 
-import { useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertTriangle,
   CheckCircle2,
   Download,
+  FolderArchive,
   ImagePlus,
   Loader2,
   RotateCcw,
+  X,
 } from "lucide-react";
 import { LANGUAGE_OPTIONS, SEND_TO_KINDLE_URL } from "@/lib/config";
 import {
+  validateAndExpandInputs,
+  type FileValidationWarning,
+  type UiLocale,
+} from "@/lib/fileValidation";
+import { getUiStrings } from "@/lib/i18n";
+import {
+  buildBatchEpubsZip,
   buildKindleEpubBlob,
   extractPdfDocument,
   processPdfToChapters,
@@ -17,9 +27,8 @@ import {
   sanitizeDownloadFilename,
   type ConversionOptions,
   type CoverImage,
-  type ExtractedPdfData,
-  type ExtractionProgress,
 } from "@/lib/pdfToKindleEpub";
+import { BatchQueue, type BookJob } from "./BatchQueue";
 import { ChapterPreview } from "./ChapterPreview";
 import { DonationCard } from "./DonationCard";
 import { Header } from "./Header";
@@ -35,97 +44,242 @@ const DEFAULT_OPTIONS: ConversionOptions = {
 
 export function PdfToEpubApp() {
   const coverInputRef = useRef<HTMLInputElement>(null);
+  const processingRef = useRef(false);
 
-  const [activeFile, setActiveFile] = useState<{
-    name: string;
-    size: number;
-    pageCount?: number;
-  } | null>(null);
-  const [isProcessing, setIsProcessing] = useState(false);
-  const [progress, setProgress] = useState<ExtractionProgress | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [coverError, setCoverError] = useState<string | null>(null);
+  const queueRef = useRef<BookJob[]>([]);
 
-  const [extractedData, setExtractedData] = useState<ExtractedPdfData | null>(null);
-  const [title, setTitle] = useState("");
-  const [author, setAuthor] = useState("");
-  const [language, setLanguage] = useState("en");
+  const [locale, setLocale] = useState<UiLocale>("en");
+  const strings = useMemo(() => getUiStrings(locale), [locale]);
+
+  const [jobs, setJobs] = useState<BookJob[]>([]);
+  const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
+  const [warnings, setWarnings] = useState<FileValidationWarning[]>([]);
+  const [isValidating, setIsValidating] = useState(false);
+
   const [options, setOptions] = useState<ConversionOptions>(DEFAULT_OPTIONS);
-  const [customCover, setCustomCover] = useState<CoverImage | null>(null);
+  const [customCovers, setCustomCovers] = useState<Record<string, CoverImage>>(
+    {}
+  );
+  const [coverError, setCoverError] = useState<string | null>(null);
+  const [exportError, setExportError] = useState<string | null>(null);
 
-  const [isBuilding, setIsBuilding] = useState(false);
+  const [isBuildingSingle, setIsBuildingSingle] = useState(false);
+  const [batchProgress, setBatchProgress] = useState<{
+    current: number;
+    total: number;
+  } | null>(null);
   const [conversionComplete, setConversionComplete] = useState(false);
 
-  const processedBook = useMemo(() => {
-    if (!extractedData) return null;
-    return processPdfToChapters(extractedData, options, title);
-  }, [extractedData, options, title]);
+  useEffect(() => {
+    document.documentElement.lang = locale;
+    document.documentElement.dir = locale === "ar" ? "rtl" : "ltr";
+  }, [locale]);
 
-  const activeCover = options.includeCover
-    ? customCover ?? extractedData?.extractedCover ?? null
-    : null;
-
-  const handleFileSelect = async (file: File) => {
-    setError(null);
-    setCoverError(null);
-    setConversionComplete(false);
-    setExtractedData(null);
-    setCustomCover(null);
-    setOptions(DEFAULT_OPTIONS);
-    setActiveFile({ name: file.name, size: file.size });
-    setIsProcessing(true);
-    setProgress({
-      phase: "loading",
-      currentPage: 0,
-      totalPages: 0,
-      percent: 4,
-    });
-
+  const toggleLocale = () => {
+    const next: UiLocale = locale === "en" ? "ar" : "en";
+    setLocale(next);
     try {
-      const data = await extractPdfDocument(file, (nextProgress) => {
-        setProgress(nextProgress);
-        if (nextProgress.totalPages > 0) {
-          setActiveFile({
-            name: file.name,
-            size: file.size,
-            pageCount: nextProgress.totalPages,
-          });
-        }
-      });
-
-      setExtractedData(data);
-      setActiveFile({
-        name: data.fileName,
-        size: data.fileSize,
-        pageCount: data.pageCount,
-      });
-      setTitle(data.suggestedTitle);
-      setAuthor(data.suggestedAuthor);
-    } catch (err) {
-      const message =
-        err instanceof Error
-          ? err.message
-          : "Could not parse this PDF file. Please verify it is not password-protected or corrupted.";
-      setError(message);
-      setActiveFile(null);
-      setProgress(null);
-    } finally {
-      setIsProcessing(false);
+      localStorage.setItem("folio-locale", next);
+    } catch {
+      // ignore storage errors
     }
   };
 
-  const handleReset = () => {
-    setActiveFile(null);
-    setExtractedData(null);
-    setCustomCover(null);
-    setProgress(null);
-    setError(null);
+  const drainQueue = useCallback(async () => {
+    if (processingRef.current) return;
+    processingRef.current = true;
+
+    try {
+      while (true) {
+        const nextJob = queueRef.current.shift();
+        if (!nextJob) break;
+        const jobId = nextJob.id;
+
+        setJobs((prev) =>
+          prev.map((j) =>
+            j.id === jobId
+              ? {
+                  ...j,
+                  status: "processing",
+                  progress: {
+                    phase: "loading",
+                    currentPage: 0,
+                    totalPages: 0,
+                    percent: 4,
+                  },
+                }
+              : j
+          )
+        );
+
+        try {
+          const data = await extractPdfDocument(nextJob.file, (progress) => {
+            setJobs((prev) =>
+              prev.map((j) => (j.id === jobId ? { ...j, progress } : j))
+            );
+          });
+
+          setJobs((prev) =>
+            prev.map((j) =>
+              j.id === jobId
+                ? {
+                    ...j,
+                    status: "ready",
+                    extractedData: data,
+                    title: data.suggestedTitle,
+                    author: data.suggestedAuthor,
+                    language: data.suggestedLanguage,
+                    progress: {
+                      phase: "done",
+                      currentPage: data.pageCount,
+                      totalPages: data.pageCount,
+                      percent: 100,
+                    },
+                  }
+                : j
+            )
+          );
+        } catch (err) {
+          const message =
+            err instanceof Error
+              ? err.message
+              : "Could not parse this PDF file. Please verify it is not password-protected or corrupted.";
+          setJobs((prev) =>
+            prev.map((j) =>
+              j.id === jobId
+                ? { ...j, status: "error", error: message, progress: null }
+                : j
+            )
+          );
+        }
+      }
+    } finally {
+      processingRef.current = false;
+    }
+  }, []);
+
+  const handleFilesSelect = useCallback(
+    async (files: File[]) => {
+      if (files.length === 0) return;
+      setExportError(null);
+      setIsValidating(true);
+
+      try {
+        const { acceptedFiles, warnings: newWarnings } =
+          await validateAndExpandInputs(files, locale);
+
+        if (newWarnings.length > 0) {
+          setWarnings((prev) => [...newWarnings, ...prev]);
+        }
+
+        if (acceptedFiles.length > 0) {
+          const newJobs: BookJob[] = acceptedFiles.map((item) => ({
+            id: item.id,
+            file: item.file,
+            sourceZip: item.sourceZip,
+            status: "queued",
+            progress: null,
+            extractedData: null,
+            title: item.file.name.replace(/\.pdf$/i, ""),
+            author: "",
+            language: "en",
+            error: null,
+          }));
+
+          setJobs((prev) => [...prev, ...newJobs]);
+          queueRef.current.push(...newJobs);
+          setSelectedJobId((prev) => prev ?? newJobs[0].id);
+          setConversionComplete(false);
+          void drainQueue();
+        }
+      } finally {
+        setIsValidating(false);
+      }
+    },
+    [locale, drainQueue]
+  );
+
+  const selectedJob = useMemo(() => {
+    if (jobs.length === 0) return null;
+    return jobs.find((j) => j.id === selectedJobId) ?? jobs[0];
+  }, [jobs, selectedJobId]);
+
+  const processedSelectedBook = useMemo(() => {
+    if (!selectedJob?.extractedData) return null;
+    return processPdfToChapters(
+      selectedJob.extractedData,
+      options,
+      selectedJob.title
+    );
+  }, [selectedJob, options]);
+
+  const activeCover = selectedJob
+    ? options.includeCover
+      ? customCovers[selectedJob.id] ??
+        selectedJob.extractedData?.extractedCover ??
+        null
+      : null
+    : null;
+
+  const readyValidJobs = useMemo(
+    () =>
+      jobs.filter(
+        (j) =>
+          j.status === "ready" &&
+          j.extractedData &&
+          j.extractedData.textQuality.status === "ok"
+      ),
+    [jobs]
+  );
+
+  const unreadableCount = useMemo(
+    () =>
+      jobs.filter(
+        (j) =>
+          j.status === "ready" &&
+          j.extractedData &&
+          j.extractedData.textQuality.status !== "ok"
+      ).length,
+    [jobs]
+  );
+
+  const handleUpdateJobField = (
+    jobId: string,
+    field: "title" | "author" | "language",
+    value: string
+  ) => {
+    setJobs((prev) =>
+      prev.map((j) => (j.id === jobId ? { ...j, [field]: value } : j))
+    );
+  };
+
+  const handleRemoveJob = (jobId: string) => {
+    queueRef.current = queueRef.current.filter((j) => j.id !== jobId);
+    setJobs((prev) => {
+      const remaining = prev.filter((j) => j.id !== jobId);
+      if (selectedJobId === jobId) {
+        setSelectedJobId(remaining[0]?.id ?? null);
+      }
+      return remaining;
+    });
+    setCustomCovers((prev) => {
+      const next = { ...prev };
+      delete next[jobId];
+      return next;
+    });
+  };
+
+  const handleClearAll = () => {
+    queueRef.current = [];
+    setJobs([]);
+    setSelectedJobId(null);
+    setCustomCovers({});
+    setWarnings([]);
     setCoverError(null);
-    setTitle("");
-    setAuthor("");
-    setLanguage("en");
+    setExportError(null);
     setOptions(DEFAULT_OPTIONS);
     setConversionComplete(false);
+    setBatchProgress(null);
   };
 
   const handleCustomCoverChange = async (
@@ -133,11 +287,11 @@ export function PdfToEpubApp() {
   ) => {
     const file = event.target.files?.[0];
     event.target.value = "";
-    if (!file) return;
+    if (!file || !selectedJob) return;
     setCoverError(null);
     try {
       const cover = await readCustomCoverImage(file);
-      setCustomCover(cover);
+      setCustomCovers((prev) => ({ ...prev, [selectedJob.id]: cover }));
       setOptions((prev) => ({ ...prev, includeCover: true }));
     } catch (err) {
       setCoverError(
@@ -146,35 +300,90 @@ export function PdfToEpubApp() {
     }
   };
 
-  const handleDownload = async () => {
-    if (!processedBook || isBuilding) return;
-    setError(null);
-    setIsBuilding(true);
+  const triggerBlobDownload = (blob: Blob, filename: string) => {
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = filename;
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+  };
+
+  const handleDownloadSingle = async () => {
+    if (
+      !selectedJob ||
+      !selectedJob.extractedData ||
+      !processedSelectedBook ||
+      selectedJob.extractedData.textQuality.status !== "ok" ||
+      isBuildingSingle
+    ) {
+      return;
+    }
+
+    setExportError(null);
+    setIsBuildingSingle(true);
     try {
       const blob = await buildKindleEpubBlob(
-        processedBook,
+        processedSelectedBook,
         {
-          title: title.trim() || "Untitled Book",
-          author: author.trim() || "Unknown Author",
-          language,
+          title: selectedJob.title.trim() || "Untitled Book",
+          author: selectedJob.author.trim() || "Unknown Author",
+          language: selectedJob.language,
         },
         activeCover
       );
-      const url = URL.createObjectURL(blob);
-      const anchor = document.createElement("a");
-      anchor.href = url;
-      anchor.download = sanitizeDownloadFilename(title);
-      document.body.appendChild(anchor);
-      anchor.click();
-      anchor.remove();
-      window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+      triggerBlobDownload(blob, sanitizeDownloadFilename(selectedJob.title));
       setConversionComplete(true);
     } catch (err) {
-      setError(
+      setExportError(
         err instanceof Error ? err.message : "Failed to generate EPUB file."
       );
     } finally {
-      setIsBuilding(false);
+      setIsBuildingSingle(false);
+    }
+  };
+
+  const handleDownloadAllZip = async () => {
+    if (readyValidJobs.length === 0 || batchProgress !== null) return;
+    setExportError(null);
+    setBatchProgress({ current: 0, total: readyValidJobs.length });
+
+    try {
+      const builtItems: Array<{ fileName: string; epubBlob: Blob }> = [];
+      for (let i = 0; i < readyValidJobs.length; i += 1) {
+        const job = readyValidJobs[i];
+        if (!job.extractedData) continue;
+        setBatchProgress({ current: i + 1, total: readyValidJobs.length });
+        const book = processPdfToChapters(job.extractedData, options, job.title);
+        const cover = options.includeCover
+          ? customCovers[job.id] ?? job.extractedData.extractedCover ?? null
+          : null;
+        const epubBlob = await buildKindleEpubBlob(
+          book,
+          {
+            title: job.title.trim() || "Untitled Book",
+            author: job.author.trim() || "Unknown Author",
+            language: job.language,
+          },
+          cover
+        );
+        builtItems.push({
+          fileName: sanitizeDownloadFilename(job.title),
+          epubBlob,
+        });
+      }
+
+      const batchZip = await buildBatchEpubsZip(builtItems);
+      triggerBlobDownload(batchZip, "folio-kindle-epubs.zip");
+      setConversionComplete(true);
+    } catch (err) {
+      setExportError(
+        err instanceof Error ? err.message : "Failed to create batch ZIP file."
+      );
+    } finally {
+      setBatchProgress(null);
     }
   };
 
@@ -182,292 +391,434 @@ export function PdfToEpubApp() {
     setOptions((prev) => ({ ...prev, [key]: value }));
   };
 
+  const selectedIsUnreadable =
+    selectedJob?.extractedData !== null &&
+    selectedJob?.extractedData?.textQuality.status !== "ok";
+
   return (
-    <div className="flex min-h-screen flex-col">
-      <Header />
+    <div
+      dir={locale === "ar" ? "rtl" : "ltr"}
+      className={`flex min-h-screen flex-col ${locale === "ar" ? "locale-ar" : ""}`}
+    >
+      <Header
+        locale={locale}
+        onToggleLocale={toggleLocale}
+        strings={strings}
+      />
 
       <main className="mx-auto w-full max-w-6xl flex-1 px-4 py-10 sm:px-6 sm:py-12">
-        {!extractedData ? (
+        {jobs.length === 0 ? (
           <div className="flex flex-col items-center">
-            <div className="mb-9 max-w-xl text-center">
-              <h1 className="font-serif text-4xl font-semibold tracking-tight text-[#1C1917] sm:text-[2.75rem] sm:leading-[1.12] dark:text-[#F5F0E8]">
-                Turn any PDF into a clean Kindle book.
+            <div className="mb-9 max-w-2xl text-center">
+              <h1 className="font-serif text-4xl font-semibold tracking-tight text-[#1C1917] sm:text-[2.75rem] sm:leading-[1.18] dark:text-[#F5F0E8]">
+                {strings.heroTitle}
               </h1>
               <p className="mt-3.5 text-base leading-relaxed text-[#57534E] dark:text-[#A8A29E]">
-                Smart paragraph reflow, automatic chapters, and strict EPUB 3
-                packaging built for Amazon Send to Kindle and KDP — with zero
-                server uploads.
+                {strings.heroSubtitle}
               </p>
             </div>
 
             <PdfDropzone
-              onFileSelect={handleFileSelect}
-              isProcessing={isProcessing}
-              progress={progress}
-              activeFile={activeFile}
-              error={error}
-              onReset={handleReset}
+              onFilesSelect={handleFilesSelect}
+              isBusy={isValidating}
+              warnings={warnings}
+              onDismissWarning={(id) =>
+                setWarnings((prev) => prev.filter((w) => w.id !== id))
+              }
+              strings={strings}
             />
           </div>
         ) : (
           <div className="space-y-6">
-            <PdfDropzone
-              onFileSelect={handleFileSelect}
-              isProcessing={isProcessing}
-              progress={progress}
-              activeFile={activeFile}
-              error={error}
-              onReset={handleReset}
-            />
-
-            {processedBook && (
-              <div className="grid grid-cols-1 items-start gap-6 lg:grid-cols-12">
-                {/* Left column: Metadata, Cover, Cleanup Toggles, Download */}
-                <div className="space-y-5 lg:col-span-5">
-                  {/* Metadata + Cover card */}
-                  <section className="rounded-2xl border border-[#E5DDD0] bg-white p-5 shadow-xs transition-colors dark:border-[#332E29] dark:bg-[#1E1B18]">
-                    <h2 className="text-xs font-semibold tracking-wide text-[#78716C] uppercase dark:text-[#8A8178]">
-                      Book Details
-                    </h2>
-
-                    <div className="mt-4 flex flex-col gap-4 sm:flex-row">
-                      {/* Cover Thumbnail */}
-                      <div className="flex shrink-0 flex-col items-center gap-2 sm:w-24">
-                        <div className="flex h-36 w-24 items-center justify-center overflow-hidden rounded-lg border border-[#E5DDD0] bg-[#FAF7F2] dark:border-[#332E29] dark:bg-[#141210]">
-                          {activeCover ? (
-                            // eslint-disable-next-line @next/next/no-img-element
-                            <img
-                              src={activeCover.dataUrl}
-                              alt="Kindle book cover preview"
-                              className="h-full w-full object-cover"
-                            />
-                          ) : (
-                            <span className="px-2 text-center text-[11px] text-[#8A8178]">
-                              No cover
-                            </span>
-                          )}
-                        </div>
-
-                        <input
-                          ref={coverInputRef}
-                          type="file"
-                          accept="image/jpeg,image/png,.jpg,.jpeg,.png"
-                          onChange={handleCustomCoverChange}
-                          className="hidden"
-                          aria-label="Upload custom cover image"
-                        />
-
-                        <button
-                          type="button"
-                          onClick={() => coverInputRef.current?.click()}
-                          className="inline-flex w-full items-center justify-center gap-1 rounded-md border border-[#E5DDD0] bg-[#FAF7F2] px-2 py-1 text-[11px] font-medium text-[#44403C] transition-colors hover:border-[#CFC3AF] hover:text-[#1C1917] dark:border-[#332E29] dark:bg-[#282420] dark:text-[#D6CEC2] dark:hover:border-[#4A433B]"
-                        >
-                          <ImagePlus className="h-3 w-3 shrink-0" />
-                          <span>Custom</span>
-                        </button>
-
-                        {customCover && extractedData.extractedCover && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setCustomCover(null);
-                              setCoverError(null);
-                            }}
-                            className="inline-flex items-center gap-1 text-[11px] text-[#78716C] underline-offset-2 hover:text-[#1C1917] hover:underline dark:text-[#A8A29E] dark:hover:text-[#F5F0E8]"
-                          >
-                            <RotateCcw className="h-2.5 w-2.5" />
-                            Use Page 1
-                          </button>
-                        )}
-                      </div>
-
-                      {/* Inputs */}
-                      <div className="min-w-0 flex-1 space-y-3">
-                        <div>
-                          <label
-                            htmlFor="book-title"
-                            className="mb-1 block text-xs font-medium text-[#44403C] dark:text-[#D6CEC2]"
-                          >
-                            Book Title
-                          </label>
-                          <input
-                            id="book-title"
-                            type="text"
-                            value={title}
-                            onChange={(e) => setTitle(e.target.value)}
-                            placeholder="Untitled Book"
-                            className="w-full rounded-lg border border-[#DCD3C4] bg-[#FAF7F2] px-3 py-2 text-sm text-[#1C1917] transition-colors placeholder:text-[#A8A29E] focus:border-[#9A3412] focus:bg-white focus:outline-none dark:border-[#3A332C] dark:bg-[#141210] dark:text-[#F5F0E8] dark:focus:border-[#EA580C]"
-                          />
-                        </div>
-
-                        <div>
-                          <label
-                            htmlFor="book-author"
-                            className="mb-1 block text-xs font-medium text-[#44403C] dark:text-[#D6CEC2]"
-                          >
-                            Author
-                          </label>
-                          <input
-                            id="book-author"
-                            type="text"
-                            value={author}
-                            onChange={(e) => setAuthor(e.target.value)}
-                            placeholder="Unknown Author"
-                            className="w-full rounded-lg border border-[#DCD3C4] bg-[#FAF7F2] px-3 py-2 text-sm text-[#1C1917] transition-colors placeholder:text-[#A8A29E] focus:border-[#9A3412] focus:bg-white focus:outline-none dark:border-[#3A332C] dark:bg-[#141210] dark:text-[#F5F0E8] dark:focus:border-[#EA580C]"
-                          />
-                        </div>
-
-                        <div>
-                          <label
-                            htmlFor="book-language"
-                            className="mb-1 block text-xs font-medium text-[#44403C] dark:text-[#D6CEC2]"
-                          >
-                            Language
-                          </label>
-                          <select
-                            id="book-language"
-                            value={language}
-                            onChange={(e) => setLanguage(e.target.value)}
-                            className="w-full rounded-lg border border-[#DCD3C4] bg-[#FAF7F2] px-3 py-2 text-sm text-[#1C1917] transition-colors focus:border-[#9A3412] focus:bg-white focus:outline-none dark:border-[#3A332C] dark:bg-[#141210] dark:text-[#F5F0E8] dark:focus:border-[#EA580C]"
-                          >
-                            {LANGUAGE_OPTIONS.map((lang) => (
-                              <option key={lang.code} value={lang.code}>
-                                {lang.label} ({lang.code})
-                              </option>
-                            ))}
-                          </select>
+            {/* Warnings banner when additional files/ZIPs are rejected */}
+            {warnings.length > 0 && (
+              <div className="space-y-2.5" role="alert">
+                {warnings.map((warning) => (
+                  <div
+                    key={warning.id}
+                    className="rounded-2xl border border-amber-700/30 bg-amber-50/90 p-4 text-sm text-amber-950 shadow-xs dark:border-amber-400/30 dark:bg-amber-950/35 dark:text-amber-100"
+                  >
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="flex items-start gap-2.5">
+                        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700 dark:text-amber-300" />
+                        <div className="space-y-1">
+                          <p className="font-semibold">
+                            {strings.warningHeading}
+                          </p>
+                          <p className="text-xs leading-relaxed">
+                            {warning.message}
+                          </p>
+                          <ul className="mt-1.5 space-y-0.5 border-t border-amber-700/15 pt-1.5 text-[11px] opacity-90 dark:border-amber-300/20">
+                            <li>• {warning.pdfFormatNote}</li>
+                            <li>• {warning.zipFormatNote}</li>
+                          </ul>
                         </div>
                       </div>
-                    </div>
-
-                    {coverError && (
-                      <p className="mt-3 text-xs text-red-700 dark:text-red-300">
-                        {coverError}
-                      </p>
-                    )}
-                  </section>
-
-                  {/* Cleanup Toggles card */}
-                  <section className="rounded-2xl border border-[#E5DDD0] bg-white p-5 shadow-xs transition-colors dark:border-[#332E29] dark:bg-[#1E1B18]">
-                    <div className="mb-3 flex items-center justify-between">
-                      <h2 className="text-xs font-semibold tracking-wide text-[#78716C] uppercase dark:text-[#8A8178]">
-                        Kindle Cleanup Options
-                      </h2>
-                      <span className="text-[11px] text-[#8A8178]">
-                        Updates preview live
-                      </span>
-                    </div>
-
-                    <div className="space-y-2.5">
-                      <ToggleSwitch
-                        id="toggle-headers"
-                        label="Strip headers, footers & page numbers"
-                        description="Ignore top/bottom 8% margins, repeated running lines, and standalone page numbers."
-                        checked={options.stripHeadersFooters}
-                        onChange={(val) => updateOption("stripHeadersFooters", val)}
-                        badge={
-                          options.stripHeadersFooters &&
-                          processedBook.stats.strippedLinesCount > 0
-                            ? `${processedBook.stats.strippedLinesCount} removed`
-                            : undefined
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setWarnings((prev) =>
+                            prev.filter((w) => w.id !== warning.id)
+                          )
                         }
-                      />
-
-                      <ToggleSwitch
-                        id="toggle-reflow"
-                        label="Smart paragraph reflow"
-                        description="Merge mid-sentence line wraps and de-hyphenate split words while keeping paragraph breaks."
-                        checked={options.smartReflow}
-                        onChange={(val) => updateOption("smartReflow", val)}
-                        badge={
-                          options.smartReflow
-                            ? `${processedBook.stats.paragraphCount} paragraphs`
-                            : undefined
-                        }
-                      />
-
-                      <ToggleSwitch
-                        id="toggle-chapters"
-                        label="Auto chapters & TOC"
-                        description="Detect headings larger than body text as H1/H2 and generate EPUB 3 + NCX tables of contents."
-                        checked={options.autoChapters}
-                        onChange={(val) => updateOption("autoChapters", val)}
-                        badge={
-                          options.autoChapters
-                            ? `${processedBook.stats.chapterCount} ${
-                                processedBook.stats.chapterCount === 1
-                                  ? "chapter"
-                                  : "chapters"
-                              }`
-                            : undefined
-                        }
-                      />
-
-                      <ToggleSwitch
-                        id="toggle-cover"
-                        label="Extract Page 1 as Kindle Cover"
-                        description="Embed Page 1 (or your custom image) using both EPUB 3 and EPUB 2 cover declarations."
-                        checked={options.includeCover}
-                        onChange={(val) => updateOption("includeCover", val)}
-                      />
-                    </div>
-                  </section>
-
-                  {/* Download + Send to Kindle handoff */}
-                  <div className="space-y-3">
-                    <button
-                      type="button"
-                      onClick={handleDownload}
-                      disabled={isBuilding}
-                      className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-xl bg-[#9A3412] px-5 py-3.5 text-sm font-semibold text-white shadow-sm transition-colors hover:bg-[#7C2D12] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#9A3412]/50 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-60 dark:bg-[#C2410C] dark:hover:bg-[#9A3412]"
-                    >
-                      {isBuilding ? (
-                        <>
-                          <Loader2 className="h-4 w-4 animate-spin" />
-                          Packaging Kindle EPUB 3…
-                        </>
-                      ) : conversionComplete ? (
-                        <>
-                          <CheckCircle2 className="h-4 w-4" />
-                          Download Kindle EPUB
-                        </>
-                      ) : (
-                        <>
-                          <Download className="h-4 w-4" />
-                          Download Kindle EPUB
-                        </>
-                      )}
-                    </button>
-
-                    <p className="text-center text-xs text-[#57534E] dark:text-[#A8A29E]">
-                      Next step: Drag this file into{" "}
-                      <a
-                        href={SEND_TO_KINDLE_URL}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="font-medium text-[#9A3412] underline decoration-[#9A3412]/40 underline-offset-2 hover:decoration-[#9A3412] dark:text-[#FDBA74] dark:decoration-[#FDBA74]/40"
+                        aria-label={strings.dismissLabel}
+                        className="shrink-0 cursor-pointer rounded-md p-1 text-amber-800/70 hover:bg-amber-200/50 dark:text-amber-200/70 dark:hover:bg-amber-800/40"
                       >
-                        amazon.com/sendtokindle
-                      </a>{" "}
-                      to send it to your Kindle.
-                    </p>
-
-                    {conversionComplete && <DonationCard />}
+                        <X className="h-4 w-4" />
+                      </button>
+                    </div>
                   </div>
-                </div>
-
-                {/* Right column: Sticky First-Chapter Preview */}
-                <div className="lg:sticky lg:top-20 lg:col-span-7">
-                  <ChapterPreview book={processedBook} bookTitle={title} />
-                </div>
+                ))}
               </div>
             )}
+
+            <BatchQueue
+              jobs={jobs}
+              selectedJobId={selectedJob?.id ?? null}
+              onSelectJob={setSelectedJobId}
+              onRemoveJob={handleRemoveJob}
+              onAddFiles={handleFilesSelect}
+              onClearAll={handleClearAll}
+              strings={strings}
+            />
+
+            {selectedJob && selectedJob.status === "error" && (
+              <div
+                role="alert"
+                className="rounded-2xl border border-red-700/20 bg-red-50 p-4 text-sm text-red-900 dark:border-red-400/25 dark:bg-red-950/30 dark:text-red-200"
+              >
+                {selectedJob.error}
+              </div>
+            )}
+
+            {selectedJob &&
+              selectedJob.extractedData &&
+              processedSelectedBook && (
+                <div className="grid grid-cols-1 items-start gap-6 lg:grid-cols-12">
+                  {/* Left column: Metadata, Cover, Cleanup Toggles, Download */}
+                  <div className="space-y-5 lg:col-span-5">
+                    <section className="rounded-2xl border border-[#E5DDD0] bg-white p-5 shadow-xs transition-colors dark:border-[#332E29] dark:bg-[#1E1B18]">
+                      <h2 className="text-xs font-semibold tracking-wide text-[#78716C] uppercase dark:text-[#8A8178]">
+                        {strings.bookDetailsHeading}
+                      </h2>
+
+                      <div className="mt-4 flex flex-col gap-4 sm:flex-row">
+                        {/* Cover Thumbnail */}
+                        <div className="flex shrink-0 flex-col items-center gap-2 sm:w-24">
+                          <div className="flex h-36 w-24 items-center justify-center overflow-hidden rounded-lg border border-[#E5DDD0] bg-[#FAF7F2] dark:border-[#332E29] dark:bg-[#141210]">
+                            {activeCover ? (
+                              // eslint-disable-next-line @next/next/no-img-element
+                              <img
+                                src={activeCover.dataUrl}
+                                alt="Kindle book cover preview"
+                                className="h-full w-full object-cover"
+                              />
+                            ) : (
+                              <span className="px-2 text-center text-[11px] text-[#8A8178]">
+                                {strings.noCoverLabel}
+                              </span>
+                            )}
+                          </div>
+
+                          <input
+                            ref={coverInputRef}
+                            type="file"
+                            accept="image/jpeg,image/png,.jpg,.jpeg,.png"
+                            onChange={handleCustomCoverChange}
+                            className="hidden"
+                            aria-label="Upload custom cover image"
+                          />
+
+                          <button
+                            type="button"
+                            onClick={() => coverInputRef.current?.click()}
+                            className="inline-flex w-full cursor-pointer items-center justify-center gap-1 rounded-md border border-[#E5DDD0] bg-[#FAF7F2] px-2 py-1 text-[11px] font-medium text-[#44403C] transition-colors hover:border-[#CFC3AF] hover:text-[#1C1917] dark:border-[#332E29] dark:bg-[#282420] dark:text-[#D6CEC2] dark:hover:border-[#4A433B]"
+                          >
+                            <ImagePlus className="h-3 w-3 shrink-0" />
+                            <span>{strings.customCoverButton}</span>
+                          </button>
+
+                          {customCovers[selectedJob.id] &&
+                            selectedJob.extractedData.extractedCover && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setCustomCovers((prev) => {
+                                    const next = { ...prev };
+                                    delete next[selectedJob.id];
+                                    return next;
+                                  });
+                                  setCoverError(null);
+                                }}
+                                className="inline-flex cursor-pointer items-center gap-1 text-[11px] text-[#78716C] underline-offset-2 hover:text-[#1C1917] hover:underline dark:text-[#A8A29E] dark:hover:text-[#F5F0E8]"
+                              >
+                                <RotateCcw className="h-2.5 w-2.5" />
+                                {strings.usePageOneButton}
+                              </button>
+                            )}
+                        </div>
+
+                        {/* Inputs */}
+                        <div className="min-w-0 flex-1 space-y-3">
+                          <div>
+                            <label
+                              htmlFor="book-title"
+                              className="mb-1 block text-xs font-medium text-[#44403C] dark:text-[#D6CEC2]"
+                            >
+                              {strings.titleLabel}
+                            </label>
+                            <input
+                              id="book-title"
+                              type="text"
+                              dir={
+                                selectedJob.language === "ar" ? "rtl" : "auto"
+                              }
+                              value={selectedJob.title}
+                              onChange={(e) =>
+                                handleUpdateJobField(
+                                  selectedJob.id,
+                                  "title",
+                                  e.target.value
+                                )
+                              }
+                              placeholder={strings.titlePlaceholder}
+                              className="w-full rounded-lg border border-[#DCD3C4] bg-[#FAF7F2] px-3 py-2 text-sm text-[#1C1917] transition-colors placeholder:text-[#A8A29E] focus:border-[#9A3412] focus:bg-white focus:outline-none dark:border-[#3A332C] dark:bg-[#141210] dark:text-[#F5F0E8] dark:focus:border-[#EA580C]"
+                            />
+                          </div>
+
+                          <div>
+                            <label
+                              htmlFor="book-author"
+                              className="mb-1 block text-xs font-medium text-[#44403C] dark:text-[#D6CEC2]"
+                            >
+                              {strings.authorLabel}
+                            </label>
+                            <input
+                              id="book-author"
+                              type="text"
+                              dir="auto"
+                              value={selectedJob.author}
+                              onChange={(e) =>
+                                handleUpdateJobField(
+                                  selectedJob.id,
+                                  "author",
+                                  e.target.value
+                                )
+                              }
+                              placeholder={strings.authorPlaceholder}
+                              className="w-full rounded-lg border border-[#DCD3C4] bg-[#FAF7F2] px-3 py-2 text-sm text-[#1C1917] transition-colors placeholder:text-[#A8A29E] focus:border-[#9A3412] focus:bg-white focus:outline-none dark:border-[#3A332C] dark:bg-[#141210] dark:text-[#F5F0E8] dark:focus:border-[#EA580C]"
+                            />
+                          </div>
+
+                          <div>
+                            <label
+                              htmlFor="book-language"
+                              className="mb-1 block text-xs font-medium text-[#44403C] dark:text-[#D6CEC2]"
+                            >
+                              {strings.languageLabel}
+                            </label>
+                            <select
+                              id="book-language"
+                              value={selectedJob.language}
+                              onChange={(e) =>
+                                handleUpdateJobField(
+                                  selectedJob.id,
+                                  "language",
+                                  e.target.value
+                                )
+                              }
+                              className="w-full rounded-lg border border-[#DCD3C4] bg-[#FAF7F2] px-3 py-2 text-sm text-[#1C1917] transition-colors focus:border-[#9A3412] focus:bg-white focus:outline-none dark:border-[#3A332C] dark:bg-[#141210] dark:text-[#F5F0E8] dark:focus:border-[#EA580C]"
+                            >
+                              {LANGUAGE_OPTIONS.map((lang) => (
+                                <option key={lang.code} value={lang.code}>
+                                  {lang.label} ({lang.code})
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        </div>
+                      </div>
+
+                      {coverError && (
+                        <p className="mt-3 text-xs text-red-700 dark:text-red-300">
+                          {coverError}
+                        </p>
+                      )}
+                    </section>
+
+                    {/* Cleanup Toggles card */}
+                    <section className="rounded-2xl border border-[#E5DDD0] bg-white p-5 shadow-xs transition-colors dark:border-[#332E29] dark:bg-[#1E1B18]">
+                      <div className="mb-3 flex items-center justify-between">
+                        <h2 className="text-xs font-semibold tracking-wide text-[#78716C] uppercase dark:text-[#8A8178]">
+                          {strings.cleanupHeading}
+                        </h2>
+                        <span className="text-[11px] text-[#8A8178]">
+                          {strings.updatesLiveLabel}
+                        </span>
+                      </div>
+
+                      <div className="space-y-2.5">
+                        <ToggleSwitch
+                          id="toggle-headers"
+                          label={strings.toggleHeadersTitle}
+                          description={strings.toggleHeadersDesc}
+                          checked={options.stripHeadersFooters}
+                          onChange={(val) =>
+                            updateOption("stripHeadersFooters", val)
+                          }
+                          badge={
+                            options.stripHeadersFooters &&
+                            processedSelectedBook.stats.strippedLinesCount > 0
+                              ? strings.removedBadge(
+                                  processedSelectedBook.stats.strippedLinesCount
+                                )
+                              : undefined
+                          }
+                        />
+
+                        <ToggleSwitch
+                          id="toggle-reflow"
+                          label={strings.toggleReflowTitle}
+                          description={strings.toggleReflowDesc}
+                          checked={options.smartReflow}
+                          onChange={(val) => updateOption("smartReflow", val)}
+                          badge={
+                            options.smartReflow
+                              ? strings.paragraphsBadge(
+                                  processedSelectedBook.stats.paragraphCount
+                                )
+                              : undefined
+                          }
+                        />
+
+                        <ToggleSwitch
+                          id="toggle-chapters"
+                          label={strings.toggleChaptersTitle}
+                          description={strings.toggleChaptersDesc}
+                          checked={options.autoChapters}
+                          onChange={(val) => updateOption("autoChapters", val)}
+                          badge={
+                            options.autoChapters
+                              ? strings.chapterBadge(
+                                  processedSelectedBook.stats.chapterCount
+                                )
+                              : undefined
+                          }
+                        />
+
+                        <ToggleSwitch
+                          id="toggle-cover"
+                          label={strings.toggleCoverTitle}
+                          description={strings.toggleCoverDesc}
+                          checked={options.includeCover}
+                          onChange={(val) => updateOption("includeCover", val)}
+                        />
+                      </div>
+                    </section>
+
+                    {/* Download actions + Send to Kindle handoff */}
+                    <div className="space-y-3">
+                      <button
+                        type="button"
+                        onClick={handleDownloadSingle}
+                        disabled={isBuildingSingle || selectedIsUnreadable}
+                        className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-xl bg-[#9A3412] px-5 py-3.5 text-sm font-semibold text-white shadow-sm transition-colors hover:bg-[#7C2D12] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#9A3412]/50 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-55 dark:bg-[#C2410C] dark:hover:bg-[#9A3412]"
+                      >
+                        {isBuildingSingle ? (
+                          <>
+                            <Loader2 className="h-4 w-4 animate-spin" />
+                            {strings.packagingSingle}
+                          </>
+                        ) : conversionComplete && !selectedIsUnreadable ? (
+                          <>
+                            <CheckCircle2 className="h-4 w-4" />
+                            {strings.downloadSingle}
+                          </>
+                        ) : (
+                          <>
+                            <Download className="h-4 w-4" />
+                            {strings.downloadSingle}
+                          </>
+                        )}
+                      </button>
+
+                      {selectedIsUnreadable && (
+                        <p className="text-center text-xs text-amber-800 dark:text-amber-300">
+                          {strings.downloadBlockedHint}
+                        </p>
+                      )}
+
+                      {jobs.length > 1 && readyValidJobs.length > 1 && (
+                        <button
+                          type="button"
+                          onClick={handleDownloadAllZip}
+                          disabled={batchProgress !== null}
+                          className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-xl border border-[#9A3412]/30 bg-white px-5 py-3 text-sm font-semibold text-[#9A3412] shadow-xs transition-colors hover:bg-[#FBF1EA] disabled:cursor-not-allowed disabled:opacity-60 dark:border-[#EA580C]/40 dark:bg-[#1E1B18] dark:text-[#FDBA74] dark:hover:bg-[#261B15]"
+                        >
+                          {batchProgress ? (
+                            <>
+                              <Loader2 className="h-4 w-4 animate-spin" />
+                              {strings.packagingAllZip(
+                                batchProgress.current,
+                                batchProgress.total
+                              )}
+                            </>
+                          ) : (
+                            <>
+                              <FolderArchive className="h-4 w-4" />
+                              {strings.downloadAllZip(readyValidJobs.length)}
+                            </>
+                          )}
+                        </button>
+                      )}
+
+                      {jobs.length > 1 && unreadableCount > 0 && (
+                        <p className="text-center text-[11px] text-amber-800 dark:text-amber-300">
+                          {strings.skippedUnreadableNote(unreadableCount)}
+                        </p>
+                      )}
+
+                      {exportError && (
+                        <p className="text-center text-xs text-red-700 dark:text-red-300">
+                          {exportError}
+                        </p>
+                      )}
+
+                      <p className="text-center text-xs text-[#57534E] dark:text-[#A8A29E]">
+                        {strings.nextStepPrefix}
+                        <a
+                          href={SEND_TO_KINDLE_URL}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="font-medium text-[#9A3412] underline decoration-[#9A3412]/40 underline-offset-2 hover:decoration-[#9A3412] dark:text-[#FDBA74] dark:decoration-[#FDBA74]/40"
+                        >
+                          amazon.com/sendtokindle
+                        </a>
+                        {strings.nextStepSuffix}
+                      </p>
+
+                      {conversionComplete && <DonationCard strings={strings} />}
+                    </div>
+                  </div>
+
+                  {/* Right column: Sticky First-Chapter Preview */}
+                  <div className="lg:sticky lg:top-20 lg:col-span-7">
+                    <ChapterPreview
+                      book={processedSelectedBook}
+                      bookTitle={selectedJob.title}
+                      bookLanguage={selectedJob.language}
+                      textQuality={selectedJob.extractedData.textQuality}
+                      strings={strings}
+                    />
+                  </div>
+                </div>
+              )}
           </div>
         )}
       </main>
 
       <footer className="border-t border-[#E5DDD0]/80 py-5 text-center text-xs text-[#8A8178] dark:border-[#2E2924] dark:text-[#78716C]">
-        Built strictly for .pdf to .epub 3 conversion · Processed locally with PDF.js &amp; JSZip
+        {strings.footerText}
       </footer>
     </div>
   );

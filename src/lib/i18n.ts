@@ -1,0 +1,261 @@
+import type { UiLocale } from "./fileValidation";
+
+export interface UiStrings {
+  brand: string;
+  privacyBadge: string;
+  toggleDark: string;
+  switchLocaleLabel: string;
+  heroTitle: string;
+  heroSubtitle: string;
+  dropzoneTitle: string;
+  dropzoneSubtitlePrefix: string;
+  dropzoneSubtitleMiddle: string;
+  dropzoneSubtitleSuffix: string;
+  chooseFilesButton: string;
+  dropzoneMeta: string;
+  warningHeading: string;
+  dismissLabel: string;
+  queueTitle: string;
+  addMoreButton: string;
+  clearAllButton: string;
+  fromZipLabel: string;
+  pageLabel: string;
+  pagesLabel: string;
+  readyLabel: string;
+  waitingLabel: string;
+  errorLabel: string;
+  unreadableLabel: string;
+  removeFileLabel: string;
+  statusLoading: string;
+  statusCover: string;
+  statusExtracting: (current: number, total: number) => string;
+  statusReady: string;
+  bookDetailsHeading: string;
+  noCoverLabel: string;
+  customCoverButton: string;
+  usePageOneButton: string;
+  titleLabel: string;
+  titlePlaceholder: string;
+  authorLabel: string;
+  authorPlaceholder: string;
+  languageLabel: string;
+  cleanupHeading: string;
+  updatesLiveLabel: string;
+  toggleHeadersTitle: string;
+  toggleHeadersDesc: string;
+  removedBadge: (n: number) => string;
+  toggleReflowTitle: string;
+  toggleReflowDesc: string;
+  paragraphsBadge: (n: number) => string;
+  toggleChaptersTitle: string;
+  toggleChaptersDesc: string;
+  chapterBadge: (n: number) => string;
+  toggleCoverTitle: string;
+  toggleCoverDesc: string;
+  downloadSingle: string;
+  packagingSingle: string;
+  downloadAllZip: (n: number) => string;
+  packagingAllZip: (current: number, total: number) => string;
+  downloadBlockedHint: string;
+  skippedUnreadableNote: (n: number) => string;
+  nextStepPrefix: string;
+  nextStepSuffix: string;
+  donationMessage: string;
+  donationButton: string;
+  previewHeading: string;
+  wordsLabel: (n: number) => string;
+  chaptersLabel: (n: number) => string;
+  tocHeading: string;
+  previewFooterTag: string;
+  moreBlocksNote: (shown: number, total: number) => string;
+  noReadableText: string;
+  unreadableBannerTitle: string;
+  scannedReason: string;
+  corruptedReason: string;
+  antiHallucinationNote: string;
+  footerText: string;
+}
+
+const EN_STRINGS: UiStrings = {
+  brand: "Folio",
+  privacyBadge: "100% Private — Converted locally in your browser.",
+  toggleDark: "Toggle dark mode",
+  switchLocaleLabel: "العربية",
+  heroTitle: "Turn any PDF into a clean Kindle book.",
+  heroSubtitle:
+    "Full Arabic (RTL) & English support, smart paragraph reflow, batch & ZIP folder conversion, and strict EPUB 3 packaging built for Amazon Send to Kindle and KDP — zero server uploads.",
+  dropzoneTitle: "Drop PDF files or a .zip folder here",
+  dropzoneSubtitlePrefix: "Choose one or multiple ",
+  dropzoneSubtitleMiddle: " files, or a ",
+  dropzoneSubtitleSuffix:
+    " archive containing only valid PDFs. Everything is converted locally in this tab.",
+  chooseFilesButton: "Choose PDF or ZIP files",
+  dropzoneMeta: "Input: .pdf or PDF-only .zip · Output: Kindle-ready .epub 3",
+  warningHeading: "File refused — format requirements",
+  dismissLabel: "Dismiss",
+  queueTitle: "Conversion Queue",
+  addMoreButton: "Add PDFs / ZIP",
+  clearAllButton: "Clear all",
+  fromZipLabel: "from",
+  pageLabel: "page",
+  pagesLabel: "pages",
+  readyLabel: "Ready",
+  waitingLabel: "Queued",
+  errorLabel: "Failed",
+  unreadableLabel: "Unreadable text",
+  removeFileLabel: "Remove file",
+  statusLoading: "Opening PDF in local worker…",
+  statusCover: "Rendering Page 1 as Kindle cover…",
+  statusExtracting: (c, t) => `Extracting page ${c} of ${t}`,
+  statusReady: "Ready for Kindle export",
+  bookDetailsHeading: "Book Details",
+  noCoverLabel: "No cover",
+  customCoverButton: "Custom",
+  usePageOneButton: "Use Page 1",
+  titleLabel: "Book Title",
+  titlePlaceholder: "Untitled Book",
+  authorLabel: "Author",
+  authorPlaceholder: "Unknown Author",
+  languageLabel: "Language",
+  cleanupHeading: "Kindle Cleanup Options",
+  updatesLiveLabel: "Updates preview live",
+  toggleHeadersTitle: "Strip headers, footers & page numbers",
+  toggleHeadersDesc:
+    "Ignore top/bottom 8% margins, repeated running lines, and standalone page numbers (including ١٢ / صفحة).",
+  removedBadge: (n) => `${n} removed`,
+  toggleReflowTitle: "Smart paragraph reflow",
+  toggleReflowDesc:
+    "Merge mid-sentence line wraps and de-hyphenate split Latin words while preserving RTL/LTR paragraph breaks.",
+  paragraphsBadge: (n) => `${n} paragraphs`,
+  toggleChaptersTitle: "Auto chapters & TOC",
+  toggleChaptersDesc:
+    "Detect headings (including Arabic الفصل / الباب) as H1/H2 and generate EPUB 3 + NCX tables of contents.",
+  chapterBadge: (n) => (n === 1 ? "1 chapter" : `${n} chapters`),
+  toggleCoverTitle: "Extract Page 1 as Kindle Cover",
+  toggleCoverDesc:
+    "Embed Page 1 (or your custom image) using both EPUB 3 and EPUB 2 cover declarations.",
+  downloadSingle: "Download Kindle EPUB",
+  packagingSingle: "Packaging Kindle EPUB 3…",
+  downloadAllZip: (n) => `Download All Kindle EPUBs (${n}) as .zip`,
+  packagingAllZip: (c, t) => `Packaging EPUB ${c} of ${t}…`,
+  downloadBlockedHint:
+    "Export disabled to prevent garbled or hallucinated text.",
+  skippedUnreadableNote: (n) =>
+    `${n} file(s) with unreadable/scanned text will be skipped from the ZIP.`,
+  nextStepPrefix: "Next step: Drag this file into ",
+  nextStepSuffix: " to send it to your Kindle.",
+  donationMessage:
+    "Converted 100% privately on your device with zero ads. If this saved you time, consider buying me a coffee.",
+  donationButton: "Buy me a coffee",
+  previewHeading: "First-Chapter Preview",
+  wordsLabel: (n) => `${n.toLocaleString()} words`,
+  chaptersLabel: (n) => (n === 1 ? "1 chapter" : `${n} chapters`),
+  tocHeading: "Detected Table of Contents",
+  previewFooterTag: "Reflowable EPUB 3 preview",
+  moreBlocksNote: (shown, total) =>
+    `Showing first ${shown} of ${total} blocks in Chapter 1 — full book is included in the EPUB download.`,
+  noReadableText: "No readable text found in this chapter.",
+  unreadableBannerTitle: "Export blocked to avoid garbled or hallucinated text",
+  scannedReason:
+    "This PDF appears to be scanned images without an embedded Unicode text layer. Folio never guesses or invents text — please run OCR first.",
+  corruptedReason:
+    "This PDF uses non-Unicode or corrupted font encoding (missing ToUnicode CMap). Converting it directly would produce garbled symbols instead of real words.",
+  antiHallucinationNote:
+    "Tip: Re-export the source document as a standard Unicode PDF or run OCR (e.g., Arabic + English) before converting.",
+  footerText:
+    "Built strictly for .pdf (and PDF-only .zip) to .epub 3 conversion · Processed locally with PDF.js & JSZip",
+};
+
+const AR_STRINGS: UiStrings = {
+  brand: "فوليو",
+  privacyBadge: "خصوصية ١٠٠٪ — يتم التحويل محلياً داخل متصفحك.",
+  toggleDark: "تبديل الوضع الداكن",
+  switchLocaleLabel: "EN",
+  heroTitle: "حوّل أي ملف PDF إلى كتاب كيندل نظيف.",
+  heroSubtitle:
+    "دعم كامل للغة العربية (من اليمين إلى اليسار) والإنجليزية، إعادة تدفق ذكية للفقرات، تحويل متعدد وملفات ZIP، وتغليف EPUB 3 متوافق مع Amazon Send to Kindle وKDP — بدون أي رفع إلى خوادم خارجية.",
+  dropzoneTitle: "أسقط ملفات PDF أو مجلد ‎.zip‎ هنا",
+  dropzoneSubtitlePrefix: "اختر ملف ",
+  dropzoneSubtitleMiddle: " واحداً أو أكثر، أو أرشيف ",
+  dropzoneSubtitleSuffix:
+    " يحتوي فقط على ملفات PDF صالحة. يتم كل شيء محلياً في هذا المتصفح.",
+  chooseFilesButton: "اختر ملفات PDF أو ZIP",
+  dropzoneMeta:
+    "المدخلات: ‎.pdf‎ أو ‎.zip‎ يحتوي على PDF فقط · المخرجات: ‎.epub 3‎ لكيندل",
+  warningHeading: "تم رفض الملف — متطلبات التنسيق",
+  dismissLabel: "إغلاق",
+  queueTitle: "قائمة التحويل",
+  addMoreButton: "إضافة PDF / ZIP",
+  clearAllButton: "مسح الكل",
+  fromZipLabel: "من",
+  pageLabel: "صفحة",
+  pagesLabel: "صفحات",
+  readyLabel: "جاهز",
+  waitingLabel: "بالانتظار",
+  errorLabel: "فشل",
+  unreadableLabel: "نص غير قابل للقراءة",
+  removeFileLabel: "إزالة الملف",
+  statusLoading: "جارٍ فتح ملف PDF محلياً…",
+  statusCover: "جارٍ تجهيز الصفحة الأولى كغلاف كيندل…",
+  statusExtracting: (c, t) => `جارٍ استخراج الصفحة ${c} من ${t}`,
+  statusReady: "جاهز للتصدير إلى كيندل",
+  bookDetailsHeading: "بيانات الكتاب",
+  noCoverLabel: "بدون غلاف",
+  customCoverButton: "غلاف مخصص",
+  usePageOneButton: "استخدام ص ١",
+  titleLabel: "عنوان الكتاب",
+  titlePlaceholder: "كتاب بدون عنوان",
+  authorLabel: "المؤلف",
+  authorPlaceholder: "مؤلف غير معروف",
+  languageLabel: "اللغة",
+  cleanupHeading: "خيارات تنسيق كيندل",
+  updatesLiveLabel: "تحديث فوري للمعاينة",
+  toggleHeadersTitle: "إزالة الرؤوس والتذييلات وأرقام الصفحات",
+  toggleHeadersDesc:
+    "تجاهل الهوامش العلوية والسفلية (٨٪) والسطور المتكررة وأرقام الصفحات المنفردة (مثل ١٢ / صفحة).",
+  removedBadge: (n) => `تمت إزالة ${n}`,
+  toggleReflowTitle: "إعادة تدفق الفقرات الذكية",
+  toggleReflowDesc:
+    "دمج الأسطر المترابطة مع الحفاظ على فواصل الفقرات واتجاه النص العربي والإنجليزي.",
+  paragraphsBadge: (n) => `${n} فقرة`,
+  toggleChaptersTitle: "الفصول التلقائية وفهرس المحتويات",
+  toggleChaptersDesc:
+    "اكتشاف العناوين (مثل الفصل / الباب) وتوليد فهرس EPUB 3 وNCX تلقائياً.",
+  chapterBadge: (n) => (n === 1 ? "فصل واحد" : `${n} فصول`),
+  toggleCoverTitle: "استخراج الصفحة الأولى كغلاف كيندل",
+  toggleCoverDesc:
+    "تضمين الصفحة الأولى (أو صورتك المخصصة) بتعريفات EPUB 3 وEPUB 2 للغلاف.",
+  downloadSingle: "تنزيل كتاب كيندل EPUB",
+  packagingSingle: "جارٍ تجهيز ملف EPUB 3…",
+  downloadAllZip: (n) => `تنزيل كل كتب EPUB (${n}) في ملف ‎.zip‎`,
+  packagingAllZip: (c, t) => `جارٍ تجهيز الكتاب ${c} من ${t}…`,
+  downloadBlockedHint: "تم إيقاف التصدير لتفادي إنتاج نص مشوّه أو غير صحيح.",
+  skippedUnreadableNote: (n) =>
+    `سيتم تخطي ${n} ملف بسبب نص غير قابل للقراءة أو ممسوح ضوئياً.`,
+  nextStepPrefix: "الخطوة التالية: اسحب هذا الملف إلى ",
+  nextStepSuffix: " لإرساله إلى جهاز كيندل.",
+  donationMessage:
+    "تم التحويل بخصوصية ١٠٠٪ على جهازك وبدون أي إعلانات. إذا وفّر عليك هذا الوقت، يمكنك دعمي بكوب قهوة.",
+  donationButton: "ادعمني بكوب قهوة",
+  previewHeading: "معاينة الفصل الأول",
+  wordsLabel: (n) => `${n.toLocaleString()} كلمة`,
+  chaptersLabel: (n) => (n === 1 ? "فصل واحد" : `${n} فصول`),
+  tocHeading: "فهرس المحتويات المكتشف",
+  previewFooterTag: "معاينة EPUB 3 متجاوبة",
+  moreBlocksNote: (shown, total) =>
+    `عرض أول ${shown} من أصل ${total} فقرة في الفصل الأول — الكتاب الكامل داخل ملف EPUB.`,
+  noReadableText: "لم يُعثر على نص قابل للقراءة في هذا الفصل.",
+  unreadableBannerTitle: "تم إيقاف التصدير لتجنّب النص المشوّه أو المختلَق",
+  scannedReason:
+    "يبدو أن ملف PDF هذا عبارة عن صور ممسوحة ضوئياً بدون طبقة نص Unicode. التطبيق لا يخترع نصوصاً أبداً — يرجى عمل OCR أولاً.",
+  corruptedReason:
+    "يستخدم هذا الملف ترميز خطوط غير قياسي أو تالف (خريطة ToUnicode مفقودة). تحويله مباشرة سينتج رموزاً مشوّهة بدلاً من كلمات حقيقية.",
+  antiHallucinationNote:
+    "نصيحة: أعد تصدير المستند الأصلي كملف PDF بترميز Unicode قياسي أو استخدم أداة OCR تدعم العربية قبل التحويل.",
+  footerText:
+    "مخصص حصرياً لتحويل ‎.pdf‎ (وأرشيف ‎.zip‎ يحتوي على PDF فقط) إلى ‎.epub 3‎ · معالجة محلية عبر PDF.js وJSZip",
+};
+
+export function getUiStrings(locale: UiLocale): UiStrings {
+  return locale === "ar" ? AR_STRINGS : EN_STRINGS;
+}

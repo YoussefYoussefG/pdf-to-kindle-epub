@@ -1,5 +1,10 @@
 import type { Metadata } from "next";
-import { Inter, Newsreader } from "next/font/google";
+import {
+  Amiri,
+  IBM_Plex_Sans_Arabic,
+  Inter,
+  Newsreader,
+} from "next/font/google";
 import "./globals.css";
 
 const inter = Inter({
@@ -15,10 +20,25 @@ const newsreader = Newsreader({
   display: "swap",
 });
 
+const ibmPlexArabic = IBM_Plex_Sans_Arabic({
+  subsets: ["arabic"],
+  weight: ["400", "500", "600", "700"],
+  variable: "--font-arabic-sans",
+  display: "swap",
+});
+
+const amiri = Amiri({
+  subsets: ["arabic"],
+  weight: ["400", "700"],
+  style: ["normal", "italic"],
+  variable: "--font-arabic-serif",
+  display: "swap",
+});
+
 export const metadata: Metadata = {
   title: "Folio — Private PDF to Kindle EPUB Converter",
   description:
-    "Convert PDFs into clean, reflowable, Kindle-ready EPUB 3 files 100% locally in your browser. Zero uploads, zero ads, zero accounts.",
+    "Convert PDFs (Arabic & English) or PDF-only ZIP folders into clean, reflowable, Kindle-ready EPUB 3 files 100% locally in your browser. Zero uploads, zero ads.",
 };
 
 const themeInitScript = `
@@ -43,7 +63,7 @@ export default function RootLayout({
   return (
     <html
       lang="en"
-      className={`${inter.variable} ${newsreader.variable}`}
+      className={`${inter.variable} ${newsreader.variable} ${ibmPlexArabic.variable} ${amiri.variable}`}
       suppressHydrationWarning
     >
       <head>

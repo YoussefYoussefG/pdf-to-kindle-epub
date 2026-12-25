@@ -2,8 +2,13 @@
 
 import { Coffee } from "lucide-react";
 import { BUYMEACOFFEE_URL } from "@/lib/config";
+import type { UiStrings } from "@/lib/i18n";
 
-export function DonationCard() {
+interface DonationCardProps {
+  strings: UiStrings;
+}
+
+export function DonationCard({ strings }: DonationCardProps) {
   const handleSupportClick = (event: React.MouseEvent<HTMLAnchorElement>) => {
     const widgetBtn = document.getElementById("bmc-wbtn");
     if (widgetBtn) {
@@ -20,8 +25,7 @@ export function DonationCard() {
         </span>
         <div className="min-w-0 flex-1">
           <p className="text-sm leading-relaxed text-[#3B2F23] dark:text-[#EFE4D4]">
-            Converted 100% privately on your device with zero ads. If this saved
-            you time, consider buying me a coffee.
+            {strings.donationMessage}
           </p>
           <a
             href={BUYMEACOFFEE_URL}
@@ -31,7 +35,7 @@ export function DonationCard() {
             className="mt-3 inline-flex items-center gap-1.5 rounded-lg border border-amber-800/20 bg-white px-3.5 py-1.5 text-xs font-semibold text-amber-900 shadow-xs transition-colors hover:bg-amber-50 dark:border-amber-400/25 dark:bg-[#2E261D] dark:text-amber-200 dark:hover:bg-[#3A3024]"
           >
             <Coffee className="h-3.5 w-3.5" />
-            Buy me a coffee
+            {strings.donationButton}
           </a>
         </div>
       </div>

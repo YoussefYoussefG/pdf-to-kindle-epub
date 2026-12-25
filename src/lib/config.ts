@@ -11,6 +11,7 @@ export interface LanguageOption {
 
 export const LANGUAGE_OPTIONS: LanguageOption[] = [
   { code: "en", label: "English" },
+  { code: "ar", label: "العربية — Arabic" },
   { code: "es", label: "Spanish" },
   { code: "fr", label: "French" },
   { code: "de", label: "German" },
@@ -18,7 +19,6 @@ export const LANGUAGE_OPTIONS: LanguageOption[] = [
   { code: "pt", label: "Portuguese" },
   { code: "ja", label: "Japanese" },
   { code: "zh", label: "Chinese" },
-  { code: "ar", label: "Arabic" },
   { code: "nl", label: "Dutch" },
   { code: "ru", label: "Russian" },
   { code: "ko", label: "Korean" },

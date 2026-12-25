@@ -1,48 +1,71 @@
 "use client";
 
 import { useState } from "react";
-import { BookOpenText, ChevronDown, ChevronUp, List } from "lucide-react";
-import type { ProcessedBook } from "@/lib/pdfToKindleEpub";
+import {
+  AlertTriangle,
+  BookOpenText,
+  ChevronDown,
+  ChevronUp,
+  List,
+} from "lucide-react";
+import {
+  isRtlLanguage,
+  type ProcessedBook,
+  type TextQualityReport,
+} from "@/lib/pdfToKindleEpub";
+import type { UiStrings } from "@/lib/i18n";
 
 interface ChapterPreviewProps {
   book: ProcessedBook;
   bookTitle: string;
+  bookLanguage: string;
+  textQuality: TextQualityReport;
+  strings: UiStrings;
 }
 
-export function ChapterPreview({ book, bookTitle }: ChapterPreviewProps) {
+export function ChapterPreview({
+  book,
+  bookTitle,
+  bookLanguage,
+  textQuality,
+  strings,
+}: ChapterPreviewProps) {
   const [showToc, setShowToc] = useState(false);
   const firstChapter = book.chapters[0];
   const previewBlocks = firstChapter ? firstChapter.blocks.slice(0, 48) : [];
   const hasMoreBlocks = firstChapter ? firstChapter.blocks.length > 48 : false;
+  const isRtl = isRtlLanguage(bookLanguage) || book.direction === "rtl";
 
   return (
     <section
-      aria-label="First chapter preview"
+      aria-label={strings.previewHeading}
       className="flex flex-col overflow-hidden rounded-2xl border border-[#E5DDD0] bg-white shadow-xs transition-colors dark:border-[#332E29] dark:bg-[#1E1B18]"
     >
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E5DDD0] bg-[#FAF7F2] px-4 py-3 dark:border-[#332E29] dark:bg-[#181512]">
         <div className="flex items-center gap-2">
           <BookOpenText className="h-4 w-4 text-[#9A3412] dark:text-[#FDBA74]" />
           <h2 className="text-xs font-semibold tracking-wide text-[#1C1917] uppercase dark:text-[#F5F0E8]">
-            First-Chapter Preview
+            {strings.previewHeading}
           </h2>
+          {isRtl && (
+            <span className="rounded-full bg-[#9A3412]/10 px-2 py-0.5 text-[10px] font-semibold text-[#9A3412] dark:bg-[#EA580C]/15 dark:text-[#FDBA74]">
+              RTL
+            </span>
+          )}
         </div>
 
         <div className="flex items-center gap-2 text-xs text-[#57534E] dark:text-[#A8A29E]">
           <span className="tabular-nums">
-            {book.stats.totalWords.toLocaleString()} words
+            {strings.wordsLabel(book.stats.totalWords)}
           </span>
           <span aria-hidden="true">·</span>
           <button
             type="button"
             onClick={() => setShowToc((prev) => !prev)}
-            className="inline-flex items-center gap-1 rounded-md border border-[#E5DDD0] bg-white px-2 py-0.5 font-medium text-[#1C1917] transition-colors hover:border-[#CFC3AF] dark:border-[#3A332C] dark:bg-[#231F1B] dark:text-[#F5F0E8] dark:hover:border-[#52483E]"
+            className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-[#E5DDD0] bg-white px-2 py-0.5 font-medium text-[#1C1917] transition-colors hover:border-[#CFC3AF] dark:border-[#3A332C] dark:bg-[#231F1B] dark:text-[#F5F0E8] dark:hover:border-[#52483E]"
           >
             <List className="h-3 w-3" />
-            <span>
-              {book.stats.chapterCount}{" "}
-              {book.stats.chapterCount === 1 ? "chapter" : "chapters"}
-            </span>
+            <span>{strings.chaptersLabel(book.stats.chapterCount)}</span>
             {showToc ? (
               <ChevronUp className="h-3 w-3" />
             ) : (
@@ -52,15 +75,41 @@ export function ChapterPreview({ book, bookTitle }: ChapterPreviewProps) {
         </div>
       </div>
 
+      {/* Anti-hallucination / unreadable text warning */}
+      {textQuality.status !== "ok" && (
+        <div
+          role="alert"
+          className="border-b border-amber-700/25 bg-amber-50 px-5 py-4 text-xs text-amber-950 dark:border-amber-400/25 dark:bg-amber-950/35 dark:text-amber-100"
+        >
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700 dark:text-amber-300" />
+            <div className="space-y-1">
+              <p className="font-semibold">{strings.unreadableBannerTitle}</p>
+              <p className="leading-relaxed">
+                {textQuality.status === "scanned"
+                  ? strings.scannedReason
+                  : strings.corruptedReason}
+              </p>
+              <p className="text-[11px] opacity-85">
+                {strings.antiHallucinationNote}
+              </p>
+            </div>
+          </div>
+        </div>
+      )}
+
       {showToc && (
         <div className="border-b border-[#E5DDD0] bg-[#F6F1E8] px-4 py-3 dark:border-[#332E29] dark:bg-[#1A1714]">
           <p className="mb-1.5 text-[11px] font-semibold tracking-wider text-[#78716C] uppercase dark:text-[#8A8178]">
-            Detected Table of Contents
+            {strings.tocHeading}
           </p>
-          <ol className="max-h-40 space-y-1 overflow-y-auto pr-1 text-xs text-[#44403C] editorial-scroll dark:text-[#D6CEC2]">
+          <ol
+            dir={isRtl ? "rtl" : "ltr"}
+            className="editorial-scroll max-h-40 space-y-1 overflow-y-auto pr-1 text-xs text-[#44403C] dark:text-[#D6CEC2]"
+          >
             {book.chapters.map((chapter, index) => (
               <li key={chapter.id} className="flex items-baseline gap-2">
-                <span className="w-5 shrink-0 text-right tabular-nums text-[#8A8178]">
+                <span className="w-5 shrink-0 text-end tabular-nums text-[#8A8178]">
                   {index + 1}.
                 </span>
                 <span className="truncate">{chapter.title}</span>
@@ -73,11 +122,18 @@ export function ChapterPreview({ book, bookTitle }: ChapterPreviewProps) {
       {/* Kindle reading frame */}
       <div className="editorial-scroll max-h-[640px] overflow-y-auto bg-[#FFFDF9] px-6 py-7 sm:px-9 sm:py-8 dark:bg-[#1B1815]">
         <div className="mx-auto max-w-[60ch]">
-          <p className="mb-4 text-center font-serif text-xs tracking-widest text-[#8A8178] uppercase">
-            {bookTitle.trim() || "Untitled Book"}
+          <p
+            dir={isRtl ? "rtl" : "ltr"}
+            className="mb-4 text-center font-serif text-xs tracking-widest text-[#8A8178] uppercase"
+          >
+            {bookTitle.trim() || strings.titlePlaceholder}
           </p>
 
-          <div className="kindle-preview">
+          <div
+            className="kindle-preview"
+            dir={isRtl ? "rtl" : "ltr"}
+            lang={bookLanguage}
+          >
             {previewBlocks.length > 0 ? (
               previewBlocks.map((block, index) => {
                 if (block.type === "h1") {
@@ -89,24 +145,26 @@ export function ChapterPreview({ book, bookTitle }: ChapterPreviewProps) {
                 return <p key={index}>{block.text}</p>;
               })
             ) : (
-              <p>No readable text found in this chapter.</p>
+              <p>{strings.noReadableText}</p>
             )}
           </div>
 
           {hasMoreBlocks && (
             <p className="mt-6 border-t border-dashed border-[#E5DDD0] pt-4 text-center text-xs text-[#78716C] dark:border-[#332E29] dark:text-[#8A8178]">
-              Showing first {previewBlocks.length} of {firstChapter.blocks.length}{" "}
-              blocks in Chapter 1 — full book is included in the EPUB download.
+              {strings.moreBlocksNote(
+                previewBlocks.length,
+                firstChapter.blocks.length
+              )}
             </p>
           )}
         </div>
       </div>
 
-      <div className="flex items-center justify-between border-t border-[#E5DDD0] bg-[#FAF7F2] px-4 py-2 text-[11px] text-[#78716C] dark:border-[#332E29] dark:bg-[#181512] dark:text-[#8A8178]">
-        <span className="truncate">
-          {firstChapter ? firstChapter.title : "Chapter 1"}
+      <div className="flex items-center justify-between gap-2 border-t border-[#E5DDD0] bg-[#FAF7F2] px-4 py-2 text-[11px] text-[#78716C] dark:border-[#332E29] dark:bg-[#181512] dark:text-[#8A8178]">
+        <span className="truncate" dir={isRtl ? "rtl" : "ltr"}>
+          {firstChapter ? firstChapter.title : ""}
         </span>
-        <span className="shrink-0">Reflowable EPUB 3 preview</span>
+        <span className="shrink-0">{strings.previewFooterTag}</span>
       </div>
     </section>
   );

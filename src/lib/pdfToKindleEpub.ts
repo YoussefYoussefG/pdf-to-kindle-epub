@@ -1,6 +1,8 @@
 import JSZip from "jszip";
 import type { PDFPageProxy } from "pdfjs-dist";
 
+export type TextDirection = "ltr" | "rtl";
+
 export interface RawTextItem {
   str: string;
   x: number;
@@ -11,6 +13,7 @@ export interface RawTextItem {
   fontName: string;
   isBold: boolean;
   hasEOL: boolean;
+  dir?: "ltr" | "rtl" | "ttb";
 }
 
 export interface ExtractedPage {
@@ -28,6 +31,13 @@ export interface CoverImage {
   height: number;
 }
 
+export interface TextQualityReport {
+  status: "ok" | "scanned" | "corrupted_encoding";
+  readableChars: number;
+  suspiciousRatio: number;
+  reason?: string;
+}
+
 export interface ExtractedPdfData {
   fileName: string;
   fileSize: number;
@@ -35,6 +45,9 @@ export interface ExtractedPdfData {
   pages: ExtractedPage[];
   suggestedTitle: string;
   suggestedAuthor: string;
+  suggestedLanguage: string;
+  direction: TextDirection;
+  textQuality: TextQualityReport;
   extractedCover: CoverImage | null;
 }
 
@@ -82,6 +95,7 @@ export interface BookStats {
 
 export interface ProcessedBook {
   chapters: Chapter[];
+  direction: TextDirection;
   stats: BookStats;
 }
 
@@ -95,10 +109,78 @@ interface VisualLine {
   y: number;
   fontSize: number;
   isBold: boolean;
+  isRtl: boolean;
   topRatio: number;
 }
 
 const ILLEGAL_XML_CHARS = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g;
+
+// Stray BiDi formatting marks that should not linger in extracted text.
+// Preserves ZWNJ (\u200C), ZWJ (\u200D), and Arabic diacritics (\u064B-\u065F).
+const STRAY_BIDI_CONTROLS = /[\u200E\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g;
+
+// Arabic presentation forms A & B (legacy ligatures & shaped glyphs)
+const ARABIC_PRESENTATION_FORMS_RE = /[\uFB50-\uFDFF\uFE70-\uFEFF]+/g;
+
+// Core Arabic Unicode characters (excluding diacritics/punctuation for counts)
+const ARABIC_LETTER_RE = /[\u0621-\u064A\u066E-\u06D3\u06FA-\u06FF\u0750-\u077F\u08A0-\u08FF]/g;
+const RTL_CHAR_RE = /[\u0590-\u05FF\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]/g;
+const LTR_LETTER_RE = /[A-Za-z\u00C0-\u024F\u0370-\u03FF\u0400-\u04FF]/g;
+const PRIVATE_USE_RE = /[\uE000-\uF8FF]/g;
+const REPLACEMENT_CHAR_RE = /\uFFFD/g;
+
+// Common UTF-8 Arabic byte prefixes mis-decoded as Latin-1 (e.g., "Ø§Ù„")
+const ARABIC_MOJIBAKE_RE = /(?:[\u00D8\u00D9][\u0080-\u00BF]){2,}/;
+
+const RTL_LANG_PREFIXES = ["ar", "fa", "ur", "he", "ps", "sd", "ug", "yi", "ckb"];
+
+export function isRtlLanguage(language: string): boolean {
+  const normalized = (language || "").trim().toLowerCase();
+  return RTL_LANG_PREFIXES.some(
+    (prefix) => normalized === prefix || normalized.startsWith(`${prefix}-`)
+  );
+}
+
+/**
+ * Attempts deterministic repair of UTF-8-as-Latin-1 Arabic mojibake (never guesses text).
+ * Returns original text unchanged if bytes are not strictly valid UTF-8 yielding Arabic.
+ */
+function repairStrictArabicMojibake(text: string): string {
+  if (!ARABIC_MOJIBAKE_RE.test(text)) return text;
+
+  const bytes = new Uint8Array(text.length);
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code > 0xff) return text;
+    bytes[i] = code;
+  }
+
+  try {
+    const decoder = new TextDecoder("utf-8", { fatal: true });
+    const decoded = decoder.decode(bytes);
+    const arabicCount = (decoded.match(ARABIC_LETTER_RE) || []).length;
+    if (arabicCount >= 2 && !decoded.includes("\uFFFD")) {
+      return decoded;
+    }
+  } catch {
+    return text;
+  }
+
+  return text;
+}
+
+/**
+ * Normalizes Arabic presentation-form glyphs (e.g. "ﻻ" -> "لا"), repairs strict
+ * UTF-8 mojibake when deterministic, and removes stray invisible BiDi markers.
+ */
+export function normalizeArabicText(text: string): string {
+  if (!text) return text;
+  const repaired = repairStrictArabicMojibake(text);
+  const withoutControls = repaired.replace(STRAY_BIDI_CONTROLS, "");
+  return withoutControls.replace(ARABIC_PRESENTATION_FORMS_RE, (segment) =>
+    segment.normalize("NFKC")
+  );
+}
 
 /**
  * Removes illegal XML 1.0 control characters so strict parsers (Amazon Send to Kindle)
@@ -154,7 +236,7 @@ export function cleanTitleFromFilename(fileName: string): string {
 }
 
 function normalizeWhitespace(text: string): string {
-  return text
+  return normalizeArabicText(text)
     .replace(/\u00A0/g, " ")
     .replace(/[ \t\r\n]+/g, " ")
     .trim();
@@ -162,6 +244,116 @@ function normalizeWhitespace(text: string): string {
 
 function isLikelyBoldFont(fontName: string): boolean {
   return /bold|black|heavy|semibold|demibold|extrabold|medi/i.test(fontName);
+}
+
+function countMatches(text: string, re: RegExp): number {
+  const matches = text.match(re);
+  return matches ? matches.length : 0;
+}
+
+/**
+ * Detects whether extracted PDF text is readable Unicode, an image-only scan,
+ * or corrupted non-Unicode font encoding (so Folio never exports hallucinated/garbled text).
+ */
+export function analyzeTextQuality(pages: ExtractedPage[]): TextQualityReport {
+  let totalNonSpace = 0;
+  let readableChars = 0;
+  let puaChars = 0;
+  let replacementChars = 0;
+  let mojibakeHits = 0;
+
+  for (const page of pages) {
+    for (const item of page.items) {
+      const normalized = normalizeArabicText(item.str);
+      const compact = normalized.replace(/\s+/g, "");
+      if (!compact) continue;
+      totalNonSpace += compact.length;
+
+      const pua = countMatches(compact, PRIVATE_USE_RE);
+      const rep = countMatches(compact, REPLACEMENT_CHAR_RE);
+      puaChars += pua;
+      replacementChars += rep;
+
+      if (ARABIC_MOJIBAKE_RE.test(item.str) && item.str === normalized) {
+        mojibakeHits += 1;
+      }
+
+      const arabicLetters = countMatches(compact, ARABIC_LETTER_RE);
+      const ltrLetters = countMatches(compact, LTR_LETTER_RE);
+      const digits = countMatches(compact, /[0-9\u0660-\u0669\u06F0-\u06F9]/g);
+      const otherLetters = countMatches(
+        compact,
+        /[\u4E00-\u9FFF\u3040-\u30FF\uAC00-\uD7AF]/g
+      );
+      readableChars += arabicLetters + ltrLetters + digits + otherLetters;
+    }
+  }
+
+  const suspiciousChars = puaChars + replacementChars;
+  const suspiciousRatio = suspiciousChars / Math.max(1, totalNonSpace);
+
+  if (totalNonSpace === 0) {
+    return {
+      status: "scanned",
+      readableChars,
+      suspiciousRatio: 1,
+      reason:
+        "No embedded Unicode text layer was found (likely a scanned image-only PDF).",
+    };
+  }
+
+  if (
+    suspiciousRatio >= 0.08 ||
+    (replacementChars >= 5 && suspiciousRatio >= 0.03) ||
+    mojibakeHits >= 3
+  ) {
+    return {
+      status: "corrupted_encoding",
+      readableChars,
+      suspiciousRatio: Number(suspiciousRatio.toFixed(3)),
+      reason:
+        "Corrupted or non-Unicode font encoding detected (missing ToUnicode CMap).",
+    };
+  }
+
+  if (readableChars < 3) {
+    return {
+      status: "scanned",
+      readableChars,
+      suspiciousRatio: 1,
+      reason:
+        "No embedded Unicode text layer was found (likely a scanned image-only PDF).",
+    };
+  }
+
+  return {
+    status: "ok",
+    readableChars,
+    suspiciousRatio: Number(suspiciousRatio.toFixed(3)),
+  };
+}
+
+function detectLanguageAndDirection(pages: ExtractedPage[]): {
+  language: string;
+  direction: TextDirection;
+} {
+  let arabicCount = 0;
+  let ltrCount = 0;
+
+  for (const page of pages) {
+    for (const item of page.items) {
+      const normalized = normalizeArabicText(item.str);
+      arabicCount += countMatches(normalized, ARABIC_LETTER_RE);
+      ltrCount += countMatches(normalized, LTR_LETTER_RE);
+    }
+  }
+
+  const totalLetters = arabicCount + ltrCount;
+  if (totalLetters > 0 && arabicCount / totalLetters >= 0.3) {
+    return { language: "ar", direction: "rtl" };
+  }
+
+  return { language: "en", direction: "ltr" };
 }
 
 function weightedMedian(samples: Array<{ value: number; weight: number }>): number {
@@ -196,8 +388,189 @@ function percentile(values: number[], p: number, fallback: number): number {
   return valid[idx];
 }
 
+function classifyItemDirection(item: RawTextItem): "rtl" | "ltr" | "neutral" {
+  const normalized = normalizeArabicText(item.str);
+  // Arabic combining diacritics (tashkeel) are always RTL.
+  if (/^[\u064B-\u065F\u0670]+$/.test(normalized.trim())) return "rtl";
+  const rtlChars = countMatches(normalized, RTL_CHAR_RE);
+  const ltrChars = countMatches(normalized, LTR_LETTER_RE);
+  const hasDigits = /[0-9\u0660-\u0669]/.test(normalized);
+
+  if (rtlChars > 0 && rtlChars >= ltrChars) return "rtl";
+  if (ltrChars > 0) return "ltr";
+  if (hasDigits) {
+    return item.dir === "rtl" ? "rtl" : "ltr";
+  }
+  if (item.dir === "rtl") return "rtl";
+  return "neutral";
+}
+
+function getItemWidth(item: RawTextItem, text: string): number {
+  const size = item.fontSize > 0 ? item.fontSize : 12;
+  return item.width > 0 ? item.width : text.length * size * 0.5;
+}
+
+/**
+ * Joins items inside a single directional run, computing horizontal gap in reading order.
+ */
+function joinRunItems(
+  items: RawTextItem[],
+  runDir: "rtl" | "ltr"
+): string {
+  const ordered = runDir === "rtl" ? [...items].reverse() : items;
+  let out = "";
+  let prevEdge: number | null = null;
+
+  for (const item of ordered) {
+    const raw = normalizeArabicText(item.str).replace(/\u00A0/g, " ");
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+
+    const size = item.fontSize > 0 ? item.fontSize : 12;
+    const width = getItemWidth(item, trimmed);
+
+    if (prevEdge !== null) {
+      const gap = runDir === "rtl" ? prevEdge - (item.x + width) : item.x - prevEdge;
+      const alreadySpaced =
+        /\s$/.test(out) ||
+        /^\s/.test(raw) ||
+        /[\u064B-\u065F\u0670]$/.test(out);
+      if (!alreadySpaced && gap > size * 0.16) {
+        out += " ";
+      }
+    }
+
+    out += trimmed;
+    prevEdge = runDir === "rtl" ? item.x : Math.max(prevEdge ?? item.x, item.x + width);
+  }
+
+  return out;
+}
+
+/**
+ * Reconstructs a visual line with run-aware BiDi ordering so Arabic lines read
+ * right-to-left while preserving embedded LTR segments (English terms & numbers).
+ */
+function reconstructLineText(rowItems: RawTextItem[]): {
+  text: string;
+  isRtl: boolean;
+  minX: number;
+  maxEndX: number;
+} {
+  // Always start sorted spatially left-to-right.
+  const sortedByX = [...rowItems].sort((a, b) => a.x - b.x);
+
+  // Move zero-width Arabic combining marks (tashkeel) immediately BEFORE their host base
+  // glyph in spatial LTR order so reversing for RTL emits base+mark (e.g. "ض" + "ً" = "ضًا").
+  const isArabicMark = (it: RawTextItem) =>
+    /^[\u064B-\u065F\u0670]+$/.test(normalizeArabicText(it.str).trim());
+  const baseItems = sortedByX.filter((it) => !isArabicMark(it));
+  const markItems = sortedByX.filter((it) => isArabicMark(it));
+  const spatial = [...baseItems];
+  for (const mark of markItems) {
+    let targetIdx = spatial.findIndex((candidate) => {
+      if (isArabicMark(candidate)) return false;
+      const w = getItemWidth(candidate, normalizeArabicText(candidate.str).trim());
+      return mark.x >= candidate.x - 2 && mark.x <= candidate.x + w + 2;
+    });
+    if (targetIdx === -1) {
+      targetIdx = spatial.findIndex((candidate) => candidate.x >= mark.x);
+    }
+    if (targetIdx === -1) {
+      spatial.push(mark);
+    } else {
+      spatial.splice(targetIdx, 0, mark);
+    }
+  }
+
+  let minX = spatial[0].x;
+  let maxEndX = minX;
+  let totalRtl = 0;
+  let totalLtr = 0;
+  let dirRtlItems = 0;
+
+  for (const item of spatial) {
+    const normalized = normalizeArabicText(item.str);
+    const trimmed = normalized.trim();
+    const width = getItemWidth(item, trimmed);
+    minX = Math.min(minX, item.x);
+    maxEndX = Math.max(maxEndX, item.x + width);
+    totalRtl += countMatches(normalized, RTL_CHAR_RE);
+    totalLtr += countMatches(normalized, LTR_LETTER_RE);
+    if (item.dir === "rtl") dirRtlItems += 1;
+  }
+
+  const lineIsRtl =
+    totalRtl > 0
+      ? totalRtl >= totalLtr * 0.65 || dirRtlItems >= spatial.length * 0.5
+      : false;
+
+  if (!lineIsRtl) {
+    const text = normalizeWhitespace(joinRunItems(spatial, "ltr"));
+    return { text, isRtl: false, minX, maxEndX };
+  }
+
+  // First pass: classify each item individually.
+  const baseDirs: Array<"rtl" | "ltr" | "neutral"> = spatial.map((item) =>
+    classifyItemDirection(item)
+  );
+
+  // Second pass: resolve neutral items (e.g. ".", "-", "/", ":") between two LTR items
+  // as LTR so tokens like "Next.js 2026" or "user@example.com" stay intact in RTL lines.
+  const resolvedDirs: Array<"rtl" | "ltr"> = baseDirs.map((d, idx) => {
+    if (d !== "neutral") return d;
+
+    let prevDir: "rtl" | "ltr" | null = null;
+    for (let j = idx - 1; j >= 0; j -= 1) {
+      if (baseDirs[j] !== "neutral") {
+        prevDir = baseDirs[j] as "rtl" | "ltr";
+        break;
+      }
+    }
+
+    let nextDir: "rtl" | "ltr" | null = null;
+    for (let j = idx + 1; j < baseDirs.length; j += 1) {
+      if (baseDirs[j] !== "neutral") {
+        nextDir = baseDirs[j] as "rtl" | "ltr";
+        break;
+      }
+    }
+
+    if (prevDir === "ltr" && nextDir === "ltr") {
+      return "ltr";
+    }
+    return "rtl";
+  });
+
+  // Group spatially-ordered items into contiguous directional runs.
+  const runs: Array<{ dir: "rtl" | "ltr"; items: RawTextItem[] }> = [];
+  for (let i = 0; i < spatial.length; i += 1) {
+    const item = spatial[i];
+    const effectiveDir = resolvedDirs[i];
+    const prevRun = runs[runs.length - 1];
+    if (prevRun && prevRun.dir === effectiveDir) {
+      prevRun.items.push(item);
+    } else {
+      runs.push({ dir: effectiveDir, items: [item] });
+    }
+  }
+
+  // For RTL lines, reading order iterates runs from rightmost to leftmost.
+  const parts: string[] = [];
+  for (let i = runs.length - 1; i >= 0; i -= 1) {
+    const run = runs[i];
+    const part = joinRunItems(run.items, run.dir).trim();
+    if (part) parts.push(part);
+  }
+
+  const text = normalizeWhitespace(parts.join(" "));
+  return { text, isRtl: true, minX, maxEndX };
+}
+
 function groupPageItemsIntoLines(page: ExtractedPage): VisualLine[] {
-  const usable = page.items.filter((item) => item.str.replace(/\u00A0/g, " ").trim().length > 0);
+  const usable = page.items.filter(
+    (item) => normalizeArabicText(item.str).replace(/\u00A0/g, " ").trim().length > 0
+  );
   if (usable.length === 0) return [];
 
   // Sort roughly top-to-bottom (PDF y increases upward), then left-to-right.
@@ -244,48 +617,27 @@ function groupPageItemsIntoLines(page: ExtractedPage): VisualLine[] {
     }
   }
 
-  // Re-sort rows top-to-bottom and build visual lines.
   rows.sort((a, b) => b.avgY - a.avgY);
 
   const lines: VisualLine[] = [];
   for (const row of rows) {
-    row.items.sort((a, b) => a.x - b.x);
+    const { text, isRtl, minX, maxEndX } = reconstructLineText(row.items);
+    if (!text) continue;
 
-    let lineText = "";
-    let prevEndX: number | null = null;
     let weightedBold = 0;
     let totalChars = 0;
     const fontSamples: Array<{ value: number; weight: number }> = [];
 
     for (const item of row.items) {
-      const raw = item.str.replace(/\u00A0/g, " ");
-      const trimmed = raw.trim();
+      const trimmed = normalizeArabicText(item.str).trim();
       if (!trimmed) continue;
-
       const size = item.fontSize > 0 ? item.fontSize : 12;
-      if (prevEndX !== null) {
-        const gap = item.x - prevEndX;
-        const alreadySpaced = /\s$/.test(lineText) || /^\s/.test(raw);
-        if (!alreadySpaced && gap > size * 0.18) {
-          lineText += " ";
-        }
-      }
-
-      lineText += trimmed;
-      const estimatedWidth = item.width > 0 ? item.width : trimmed.length * size * 0.5;
-      prevEndX = Math.max(prevEndX ?? item.x, item.x + estimatedWidth);
-
       const charWeight = trimmed.length;
       totalChars += charWeight;
       if (item.isBold) weightedBold += charWeight;
       fontSamples.push({ value: size, weight: charWeight });
     }
 
-    const normalized = normalizeWhitespace(lineText);
-    if (!normalized) continue;
-
-    const minX = row.items[0].x;
-    const maxEndX = prevEndX ?? minX;
     const fontSize = weightedMedian(fontSamples);
     const topRatio = page.height > 0 ? 1 - row.avgY / page.height : 0.5;
 
@@ -293,12 +645,13 @@ function groupPageItemsIntoLines(page: ExtractedPage): VisualLine[] {
       pageNumber: page.pageNumber,
       pageWidth: page.width,
       pageHeight: page.height,
-      text: normalized,
+      text,
       x: minX,
       endX: maxEndX,
       y: row.avgY,
       fontSize,
       isBold: totalChars > 0 && weightedBold / totalChars >= 0.6,
+      isRtl,
       topRatio,
     });
   }
@@ -306,10 +659,17 @@ function groupPageItemsIntoLines(page: ExtractedPage): VisualLine[] {
   return lines;
 }
 
+function toAsciiDigits(text: string): string {
+  return text
+    .replace(/[\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+    .replace(/[\u06F0-\u06F9]/g, (d) => String(d.charCodeAt(0) - 0x06f0));
+}
+
 function isStandalonePageNumber(line: VisualLine): boolean {
-  const t = line.text.trim();
+  const t = toAsciiDigits(line.text).trim();
   if (/^[-–—·•\s]*\d{1,5}[-–—·•\s]*$/.test(t)) return true;
   if (/^page\s+\d{1,5}(\s*(of|\/)\s*\d{1,5})?$/i.test(t)) return true;
+  if (/^(?:صفحة|ص|صفحه)\s*\d{1,5}(\s*(?:من|\/)\s*\d{1,5})?$/i.test(t)) return true;
   if (/^\d{1,4}\s*\/\s*\d{1,4}$/.test(t)) return true;
   if (
     (line.topRatio < 0.14 || line.topRatio > 0.86) &&
@@ -321,7 +681,7 @@ function isStandalonePageNumber(line: VisualLine): boolean {
 }
 
 function normalizeHeaderFooterKey(text: string): string {
-  return text
+  return toAsciiDigits(text)
     .toLowerCase()
     .replace(/\d+/g, "#")
     .replace(/\s+/g, " ")
@@ -358,19 +718,16 @@ function stripHeadersFootersAndPageNumbers(
 
   const filteredPages = allPageLines.map((pageLines) =>
     pageLines.filter((line) => {
-      // Drop lines strictly inside the top or bottom 8% margins.
       if (line.topRatio < 0.08 || line.topRatio > 0.92) {
         strippedCount += 1;
         return false;
       }
 
-      // Drop standalone page numbers anywhere on the page.
       if (isStandalonePageNumber(line)) {
         strippedCount += 1;
         return false;
       }
 
-      // Drop repeated running headers/footers appearing across pages in top/bottom 12%.
       if (pageCount >= 4 && isHeaderOrFooterCandidate(line)) {
         const key = normalizeHeaderFooterKey(line.text);
         const occurrences = repeatedKeyPages.get(key)?.size ?? 0;
@@ -388,11 +745,11 @@ function stripHeadersFootersAndPageNumbers(
 }
 
 const CHAPTER_KEYWORD_RE =
-  /^(chapter|part|book|prologue|epilogue|introduction|preface|foreword|afterword|appendix|section)\b/i;
+  /^(chapter|part|book|prologue|epilogue|introduction|preface|foreword|afterword|appendix|section|الفصل|فصل|الباب|باب|الجزء|جزء|القسم|قسم|المقدمة|مقدمة|الخاتمة|خاتمة|تمهيد|ملحق|المبحث|مبحث)\b/i;
 
-const LIST_START_RE = /^([•●◦▪▸\-–—*]|\d{1,3}[.)]|[a-zA-Z][.)])\s+/;
+const LIST_START_RE = /^([•●◦▪▸\-–—*]|\d{1,3}[.)]|[\u0660-\u0669]{1,3}[.)]|[a-zA-Z][.)])\s+/;
 
-const TERMINAL_PUNCT_RE = /[.!?…"”'’)]$/;
+const TERMINAL_PUNCT_RE = /[.!?…؟؛"”'’)»]$/;
 
 function classifyHeading(
   line: VisualLine,
@@ -400,7 +757,7 @@ function classifyHeading(
 ): "h1" | "h2" | null {
   const text = line.text.trim();
   if (text.length < 2 || text.length > 160) return null;
-  if (/[,;]$/.test(text)) return null;
+  if (/[,;،؛]$/.test(text)) return null;
 
   const ratio = line.fontSize / medianFontSize;
 
@@ -420,7 +777,7 @@ function classifyHeading(
     line.isBold &&
     ratio >= 1.04 &&
     text.length <= 90 &&
-    !/[.!?]$/.test(text)
+    !/[.!?؟]$/.test(text)
   ) {
     return "h2";
   }
@@ -434,7 +791,8 @@ function appendLineText(existing: string, nextLine: string): string {
   if (!cleanExisting) return cleanNext;
   if (!cleanNext) return cleanExisting;
 
-  // De-hyphenate mid-word line wraps: "exam-" + "ple" -> "example"
+  // De-hyphenate Latin mid-word line wraps only: "exam-" + "ple" -> "example"
+  // Never de-hyphenate Arabic words.
   if (/[A-Za-z]{2,}-$/.test(cleanExisting) && /^[a-z]/.test(cleanNext)) {
     return `${cleanExisting.slice(0, -1)}${cleanNext}`;
   }
@@ -450,7 +808,6 @@ function buildContentBlocks(
   const allLines = filteredPages.flat();
   if (allLines.length === 0) return [];
 
-  // Compute typical vertical line spacing within pages.
   const lineGaps: number[] = [];
   for (const pageLines of filteredPages) {
     for (let i = 1; i < pageLines.length; i += 1) {
@@ -462,7 +819,6 @@ function buildContentBlocks(
   }
   const medianLineGap = simpleMedian(lineGaps, medianFontSize * 1.35);
 
-  // Per-page body geometry for smart paragraph break detection.
   const pageLeftMargin = new Map<number, number>();
   const pageRightEdge = new Map<number, number>();
   for (const pageLines of filteredPages) {
@@ -498,7 +854,6 @@ function buildContentBlocks(
       const samePage = prevLine !== null && prevLine.pageNumber === line.pageNumber;
       const verticalGap = samePage && prevLine ? prevLine.y - line.y : Infinity;
 
-      // Merge consecutive wrapped heading lines of the same level.
       if (
         prevBlockType === headingLevel &&
         samePage &&
@@ -517,7 +872,6 @@ function buildContentBlocks(
       continue;
     }
 
-    // Body line
     if (!options.smartReflow) {
       blocks.push({ type: "p", text: line.text.replace(/\u00AD/g, "") });
       prevLine = line;
@@ -537,7 +891,9 @@ function buildContentBlocks(
     const currentIsList = LIST_START_RE.test(line.text);
     const samePage = prevLine.pageNumber === line.pageNumber;
     const prevEndsWithTerminal = TERMINAL_PUNCT_RE.test(prevLine.text);
-    const prevEndsWithHyphen = /[A-Za-z]{2,}-$/.test(prevLine.text.replace(/\u00AD/g, ""));
+    const prevEndsWithHyphen = /[A-Za-z]{2,}-$/.test(
+      prevLine.text.replace(/\u00AD/g, "")
+    );
 
     if (currentIsList) {
       shouldBreak = true;
@@ -550,26 +906,40 @@ function buildContentBlocks(
       const leftMargin = pageLeftMargin.get(line.pageNumber) ?? line.x;
       const rightEdge = pageRightEdge.get(line.pageNumber) ?? line.endX;
       const bodyWidth = Math.max(100, rightEdge - leftMargin);
-      const prevWidth = prevLine.endX - leftMargin;
-      const isIndented = line.x > leftMargin + medianFontSize * 0.9;
+
+      // Mirror indentation and short-line geometry for RTL paragraphs.
+      const prevWidth = prevLine.isRtl
+        ? rightEdge - prevLine.x
+        : prevLine.endX - leftMargin;
+      const isIndented = line.isRtl
+        ? line.endX < rightEdge - medianFontSize * 0.9
+        : line.x > leftMargin + medianFontSize * 0.9;
 
       if (isIndented && (prevEndsWithTerminal || prevWidth < bodyWidth * 0.85)) {
         shouldBreak = true;
       }
 
-      if (!prevEndsWithHyphen && prevEndsWithTerminal && prevWidth < bodyWidth * 0.78) {
+      if (
+        !prevEndsWithHyphen &&
+        prevEndsWithTerminal &&
+        prevWidth < bodyWidth * 0.78
+      ) {
         shouldBreak = true;
       }
     } else {
-      // Cross-page boundary: keep merged if the previous line appears mid-sentence.
       const startsLowercase = /^[a-z]/.test(line.text);
       if (prevEndsWithTerminal && !startsLowercase && !prevEndsWithHyphen) {
         const prevLeft = pageLeftMargin.get(prevLine.pageNumber) ?? prevLine.x;
         const prevRight = pageRightEdge.get(prevLine.pageNumber) ?? prevLine.endX;
         const prevBodyWidth = Math.max(100, prevRight - prevLeft);
-        const prevWidth = prevLine.endX - prevLeft;
+        const prevWidth = prevLine.isRtl
+          ? prevRight - prevLine.x
+          : prevLine.endX - prevLeft;
         const currLeft = pageLeftMargin.get(line.pageNumber) ?? line.x;
-        const currIndented = line.x > currLeft + medianFontSize * 0.9;
+        const currRight = pageRightEdge.get(line.pageNumber) ?? line.endX;
+        const currIndented = line.isRtl
+          ? line.endX < currRight - medianFontSize * 0.9
+          : line.x > currLeft + medianFontSize * 0.9;
         if (currIndented || prevWidth < prevBodyWidth * 0.84) {
           shouldBreak = true;
         }
@@ -627,8 +997,18 @@ export function processPdfToChapters(
     }))
   );
 
+  const rtlLines = allRemainingLines.filter((l) => l.isRtl).length;
+  const direction: TextDirection =
+    extracted.direction === "rtl" ||
+    (allRemainingLines.length > 0 && rtlLines >= allRemainingLines.length * 0.45)
+      ? "rtl"
+      : "ltr";
+
   const blocks = buildContentBlocks(filteredPages, options, medianFontSize);
-  const titleFallback = fallbackTitle?.trim() || extracted.suggestedTitle || "Chapter 1";
+  const titleFallback =
+    fallbackTitle?.trim() ||
+    extracted.suggestedTitle ||
+    (direction === "rtl" ? "الفصل الأول" : "Chapter 1");
 
   let chapters: Chapter[] = [];
 
@@ -639,7 +1019,7 @@ export function processPdfToChapters(
       h1Count >= 1 ? "h1" : h2Count >= 2 ? "h2" : null;
 
     if (splitTag) {
-      let currentTitle = "Introduction";
+      let currentTitle = direction === "rtl" ? "مقدمة" : "Introduction";
       let currentBlocks: ContentBlock[] = [];
 
       const flushChapter = () => {
@@ -677,7 +1057,10 @@ export function processPdfToChapters(
         : [
             {
               type: "p" as const,
-              text: "No selectable text could be extracted from this PDF. Scanned image-only PDFs require OCR before converting to a reflowable EPUB.",
+              text:
+                direction === "rtl"
+                  ? "لم يُعثر على نص قابل للتحديد داخل ملف PDF هذا. تتطلب ملفات الصور الممسوحة ضوئياً معالجة OCR قبل التحويل إلى EPUB."
+                  : "No selectable text could be extracted from this PDF. Scanned image-only PDFs require OCR before converting to a reflowable EPUB.",
             },
           ];
     chapters = [
@@ -696,6 +1079,7 @@ export function processPdfToChapters(
 
   return {
     chapters,
+    direction,
     stats: {
       totalWords,
       chapterCount: chapters.length,
@@ -707,10 +1091,12 @@ export function processPdfToChapters(
 }
 
 function generateBookUuid(): string {
-  if (typeof globalThis.crypto !== "undefined" && typeof globalThis.crypto.randomUUID === "function") {
+  if (
+    typeof globalThis.crypto !== "undefined" &&
+    typeof globalThis.crypto.randomUUID === "function"
+  ) {
     return globalThis.crypto.randomUUID();
   }
-  // Deterministic-safe RFC4122 v4 fallback for environments without crypto.randomUUID
   return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
     const r = (Math.random() * 16) | 0;
     const v = c === "x" ? r : (r & 0x3) | 0x8;
@@ -742,6 +1128,12 @@ body {
   padding: 0 2%;
 }
 
+html[dir="rtl"] body {
+  direction: rtl;
+  text-align: right;
+  line-height: 1.8;
+}
+
 h1 {
   font-size: 1.5em;
   line-height: 1.25;
@@ -750,6 +1142,10 @@ h1 {
   text-align: left;
   page-break-after: avoid;
   break-after: avoid;
+}
+
+html[dir="rtl"] h1 {
+  text-align: right;
 }
 
 h2 {
@@ -762,6 +1158,10 @@ h2 {
   break-after: avoid;
 }
 
+html[dir="rtl"] h2 {
+  text-align: right;
+}
+
 p {
   margin: 0;
   text-indent: 0;
@@ -772,6 +1172,11 @@ p {
 p + p {
   text-indent: 1.25em;
   margin-top: 0.2em;
+}
+
+html[dir="rtl"] p + p {
+  text-indent: 0;
+  margin-top: 0.5em;
 }
 
 h1 + p,
@@ -797,6 +1202,7 @@ img.cover-image {
 nav#toc ol {
   list-style-type: none;
   padding-left: 0;
+  padding-right: 0;
   margin: 0.5em 0;
 }
 
@@ -806,12 +1212,18 @@ nav#toc li {
 `;
 }
 
-function buildCoverXhtml(title: string, language: string, coverFileName: string): string {
+function buildCoverXhtml(
+  title: string,
+  language: string,
+  direction: TextDirection,
+  coverFileName: string
+): string {
   const safeTitle = escapeXml(title || "Cover");
   const safeLang = escapeXml(language || "en");
+  const dirAttr = direction === "rtl" ? ' dir="rtl"' : "";
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE html>
-<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="${safeLang}" lang="${safeLang}">
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="${safeLang}" lang="${safeLang}"${dirAttr}>
 <head>
   <meta charset="UTF-8"/>
   <title>${safeTitle} — Cover</title>
@@ -826,9 +1238,14 @@ function buildCoverXhtml(title: string, language: string, coverFileName: string)
 `;
 }
 
-function buildChapterXhtml(chapter: Chapter, language: string): string {
+function buildChapterXhtml(
+  chapter: Chapter,
+  language: string,
+  direction: TextDirection
+): string {
   const safeLang = escapeXml(language || "en");
   const safeTitle = escapeXml(chapter.title);
+  const dirAttr = direction === "rtl" ? ' dir="rtl"' : "";
   const bodyHtml = chapter.blocks
     .map((block) => {
       const escaped = escapeXml(block.text);
@@ -838,7 +1255,7 @@ function buildChapterXhtml(chapter: Chapter, language: string): string {
 
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE html>
-<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="${safeLang}" lang="${safeLang}">
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="${safeLang}" lang="${safeLang}"${dirAttr}>
 <head>
   <meta charset="UTF-8"/>
   <title>${safeTitle}</title>
@@ -854,9 +1271,16 @@ ${bodyHtml}
 function buildNavXhtml(
   chapters: Chapter[],
   language: string,
+  direction: TextDirection,
   hasCover: boolean
 ): string {
   const safeLang = escapeXml(language || "en");
+  const dirAttr = direction === "rtl" ? ' dir="rtl"' : "";
+  const isArabic = language.toLowerCase().startsWith("ar");
+  const tocTitle = isArabic ? "فهرس المحتويات" : "Table of Contents";
+  const coverLabel = isArabic ? "الغلاف" : "Cover";
+  const startLabel = isArabic ? "بداية القراءة" : "Start Reading";
+
   const tocItems = chapters
     .map(
       (chapter) =>
@@ -865,24 +1289,24 @@ function buildNavXhtml(
     .join("\n");
 
   const coverLandmark = hasCover
-    ? `      <li><a epub:type="cover" href="cover.xhtml">Cover</a></li>\n`
+    ? `      <li><a epub:type="cover" href="cover.xhtml">${escapeXml(coverLabel)}</a></li>\n`
     : "";
   const firstChapter = chapters[0];
   const startLandmark = firstChapter
-    ? `      <li><a epub:type="bodymatter" href="${escapeXml(firstChapter.fileName)}">Start Reading</a></li>\n`
+    ? `      <li><a epub:type="bodymatter" href="${escapeXml(firstChapter.fileName)}">${escapeXml(startLabel)}</a></li>\n`
     : "";
 
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE html>
-<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="${safeLang}" lang="${safeLang}">
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="${safeLang}" lang="${safeLang}"${dirAttr}>
 <head>
   <meta charset="UTF-8"/>
-  <title>Table of Contents</title>
+  <title>${escapeXml(tocTitle)}</title>
   <link rel="stylesheet" type="text/css" href="styles.css"/>
 </head>
 <body>
   <nav epub:type="toc" id="toc">
-    <h1>Table of Contents</h1>
+    <h1>${escapeXml(tocTitle)}</h1>
     <ol>
 ${tocItems}
     </ol>
@@ -890,7 +1314,7 @@ ${tocItems}
   <nav epub:type="landmarks" id="landmarks" hidden="hidden">
     <h2>Landmarks</h2>
     <ol>
-${coverLandmark}      <li><a epub:type="toc" href="nav.xhtml">Table of Contents</a></li>
+${coverLandmark}      <li><a epub:type="toc" href="nav.xhtml">${escapeXml(tocTitle)}</a></li>
 ${startLandmark}    </ol>
   </nav>
 </body>
@@ -939,6 +1363,7 @@ ${navPoints}
 function buildContentOpf(
   book: ProcessedBook,
   metadata: BookMetadata,
+  direction: TextDirection,
   uid: string,
   modified: string,
   cover: { fileName: string; mimeType: "image/jpeg" | "image/png" } | null
@@ -946,6 +1371,12 @@ function buildContentOpf(
   const safeTitle = escapeXml(metadata.title.trim() || "Untitled Book");
   const safeAuthor = escapeXml(metadata.author.trim() || "Unknown Author");
   const safeLang = escapeXml(metadata.language.trim() || "en");
+  const isArabic = metadata.language.toLowerCase().startsWith("ar");
+  const tocGuideTitle = isArabic ? "فهرس المحتويات" : "Table of Contents";
+  const coverGuideTitle = isArabic ? "الغلاف" : "Cover";
+  const startGuideTitle = isArabic ? "البداية" : "Start";
+  const spineDirAttr =
+    direction === "rtl" ? ' page-progression-direction="rtl"' : "";
 
   const coverMeta = cover
     ? `    <meta name="cover" content="cover-image"/>\n`
@@ -968,11 +1399,11 @@ function buildContentOpf(
     .join("\n");
 
   const coverGuide = cover
-    ? `    <reference type="cover" title="Cover" href="cover.xhtml"/>\n`
+    ? `    <reference type="cover" title="${escapeXml(coverGuideTitle)}" href="cover.xhtml"/>\n`
     : "";
   const firstChapter = book.chapters[0];
   const textGuide = firstChapter
-    ? `    <reference type="text" title="Start" href="${escapeXml(firstChapter.fileName)}"/>\n`
+    ? `    <reference type="text" title="${escapeXml(startGuideTitle)}" href="${escapeXml(firstChapter.fileName)}"/>\n`
     : "";
 
   return `<?xml version="1.0" encoding="UTF-8"?>
@@ -990,18 +1421,18 @@ ${coverMeta}  </metadata>
     <item id="css" href="styles.css" media-type="text/css"/>
 ${coverManifest}${chapterManifest}
   </manifest>
-  <spine toc="ncx">
+  <spine toc="ncx"${spineDirAttr}>
 ${coverSpine}${chapterSpine}
   </spine>
   <guide>
-${coverGuide}    <reference type="toc" title="Table of Contents" href="nav.xhtml"/>
+${coverGuide}    <reference type="toc" title="${escapeXml(tocGuideTitle)}" href="nav.xhtml"/>
 ${textGuide}  </guide>
 </package>
 `;
 }
 
 /**
- * Builds the JSZip archive following strict EPUB 3 + legacy Kindle requirements.
+ * Builds the JSZip archive following strict EPUB 3 + RTL + legacy Kindle requirements.
  */
 export function buildKindleEpubZip(
   book: ProcessedBook,
@@ -1012,6 +1443,8 @@ export function buildKindleEpubZip(
   const title = metadata.title.trim() || "Untitled Book";
   const author = metadata.author.trim() || "Unknown Author";
   const language = metadata.language.trim() || "en";
+  const direction: TextDirection =
+    isRtlLanguage(language) || book.direction === "rtl" ? "rtl" : "ltr";
   const uid = `urn:uuid:${generateBookUuid()}`;
   const modified = formatDctermsModified();
 
@@ -1028,16 +1461,35 @@ export function buildKindleEpubZip(
     zip.file(`OEBPS/images/${coverFileName}`, cover.bytes, {
       compression: "STORE",
     });
-    zip.file("OEBPS/cover.xhtml", buildCoverXhtml(title, language, coverFileName));
+    zip.file(
+      "OEBPS/cover.xhtml",
+      buildCoverXhtml(title, language, direction, coverFileName)
+    );
   }
 
   for (const chapter of book.chapters) {
-    zip.file(`OEBPS/${chapter.fileName}`, buildChapterXhtml(chapter, language));
+    zip.file(
+      `OEBPS/${chapter.fileName}`,
+      buildChapterXhtml(chapter, language, direction)
+    );
   }
 
-  zip.file("OEBPS/nav.xhtml", buildNavXhtml(book.chapters, language, coverSpec !== null));
+  zip.file(
+    "OEBPS/nav.xhtml",
+    buildNavXhtml(book.chapters, language, direction, coverSpec !== null)
+  );
   zip.file("OEBPS/toc.ncx", buildTocNcx(book.chapters, title, author, uid));
-  zip.file("OEBPS/content.opf", buildContentOpf(book, { title, author, language }, uid, modified, coverSpec));
+  zip.file(
+    "OEBPS/content.opf",
+    buildContentOpf(
+      book,
+      { title, author, language },
+      direction,
+      uid,
+      modified,
+      coverSpec
+    )
+  );
 
   return zip;
 }
@@ -1054,6 +1506,38 @@ export async function buildKindleEpubBlob(
   return zip.generateAsync({
     type: "blob",
     mimeType: "application/epub+zip",
+    compression: "DEFLATE",
+    compressionOptions: { level: 6 },
+  });
+}
+
+/**
+ * Packages multiple converted EPUB blobs into a single .zip archive, safely
+ * deduplicating colliding filenames.
+ */
+export async function buildBatchEpubsZip(
+  items: Array<{ fileName: string; epubBlob: Blob }>
+): Promise<Blob> {
+  const zip = new JSZip();
+  const usedNames = new Map<string, number>();
+
+  for (const item of items) {
+    const cleanName = sanitizeDownloadFilename(item.fileName);
+    const key = cleanName.toLowerCase();
+    const count = usedNames.get(key) ?? 0;
+    usedNames.set(key, count + 1);
+
+    const finalName =
+      count === 0
+        ? cleanName
+        : cleanName.replace(/\.epub$/i, ` (${count + 1}).epub`);
+
+    zip.file(finalName, item.epubBlob, { compression: "STORE" });
+  }
+
+  return zip.generateAsync({
+    type: "blob",
+    mimeType: "application/zip",
     compression: "DEFLATE",
     compressionOptions: { level: 6 },
   });
@@ -1077,7 +1561,11 @@ async function renderPageOneAsCover(
 
   const targetWidth = 1000;
   const maxHeight = 1600;
-  const scale = Math.min(targetWidth / baseViewport.width, maxHeight / baseViewport.height, 2.5);
+  const scale = Math.min(
+    targetWidth / baseViewport.width,
+    maxHeight / baseViewport.height,
+    2.5
+  );
   const viewport = pdfPage.getViewport({ scale });
 
   const width = Math.max(1, Math.floor(viewport.width));
@@ -1089,7 +1577,6 @@ async function renderPageOneAsCover(
   const ctx = canvas.getContext("2d");
   if (!ctx) return null;
 
-  // Fill white first so transparent PDF pages never render black in JPEG.
   ctx.fillStyle = "#ffffff";
   ctx.fillRect(0, 0, width, height);
 
@@ -1102,7 +1589,6 @@ async function renderPageOneAsCover(
   const dataUrl = canvas.toDataURL("image/jpeg", 0.88);
   const bytes = dataUrlToBytes(dataUrl);
 
-  // Release canvas memory promptly.
   canvas.width = 0;
   canvas.height = 0;
 
@@ -1116,8 +1602,8 @@ async function renderPageOneAsCover(
 }
 
 /**
- * Extracts text geometry, metadata, and Page 1 cover image from a PDF File
- * using pdfjs-dist locally in the browser Web Worker.
+ * Extracts text geometry, metadata, Arabic/RTL direction, text integrity report,
+ * and Page 1 cover image from a PDF File using self-hosted pdfjs-dist worker & CMaps.
  */
 export async function extractPdfDocument(
   file: File,
@@ -1134,13 +1620,15 @@ export async function extractPdfDocument(
     percent: 4,
   });
 
-  // Dynamic import keeps pdfjs-dist out of Next.js SSR bundles.
   const pdfjs = await import("pdfjs-dist");
   pdfjs.GlobalWorkerOptions.workerSrc = "/pdf.worker.min.mjs";
 
   const arrayBuffer = await file.arrayBuffer();
   const loadingTask = pdfjs.getDocument({
     data: new Uint8Array(arrayBuffer),
+    cMapUrl: "/cmaps/",
+    cMapPacked: true,
+    standardFontDataUrl: "/standard_fonts/",
     useSystemFonts: true,
   });
 
@@ -1155,10 +1643,10 @@ export async function extractPdfDocument(
       const meta = await pdf.getMetadata();
       const info = meta?.info as Record<string, unknown> | undefined;
       if (info && typeof info.Title === "string" && info.Title.trim().length > 0) {
-        suggestedTitle = info.Title.trim();
+        suggestedTitle = normalizeArabicText(info.Title).trim();
       }
       if (info && typeof info.Author === "string" && info.Author.trim().length > 0) {
-        suggestedAuthor = info.Author.trim();
+        suggestedAuthor = normalizeArabicText(info.Author).trim();
       }
     } catch {
       // Metadata is optional; fall back to filename.
@@ -1175,7 +1663,9 @@ export async function extractPdfDocument(
       const items: RawTextItem[] = [];
       for (const rawItem of textContent.items) {
         if (!("str" in rawItem)) continue;
-        const transform = Array.isArray(rawItem.transform) ? rawItem.transform : [1, 0, 0, 1, 0, 0];
+        const transform = Array.isArray(rawItem.transform)
+          ? rawItem.transform
+          : [1, 0, 0, 1, 0, 0];
         const a = Number(transform[0]) || 0;
         const b = Number(transform[1]) || 0;
         const c = Number(transform[2]) || 0;
@@ -1185,6 +1675,8 @@ export async function extractPdfDocument(
         const scaleY = Math.hypot(c, d);
         const scaleX = Math.hypot(a, b);
         const fontSize = scaleY || scaleX || rawItem.height || 12;
+        const dir =
+          rawItem.dir === "rtl" || rawItem.dir === "ttb" ? rawItem.dir : "ltr";
 
         items.push({
           str: rawItem.str,
@@ -1196,6 +1688,7 @@ export async function extractPdfDocument(
           fontName: rawItem.fontName || "",
           isBold: isLikelyBoldFont(rawItem.fontName || ""),
           hasEOL: Boolean(rawItem.hasEOL),
+          dir,
         });
       }
 
@@ -1222,7 +1715,10 @@ export async function extractPdfDocument(
 
       page.cleanup();
 
-      const percent = Math.min(96, Math.round((pageNumber / Math.max(1, totalPages)) * 88) + 8);
+      const percent = Math.min(
+        96,
+        Math.round((pageNumber / Math.max(1, totalPages)) * 88) + 8
+      );
       onProgress?.({
         phase: "extracting",
         currentPage: pageNumber,
@@ -1230,6 +1726,10 @@ export async function extractPdfDocument(
         percent,
       });
     }
+
+    const textQuality = analyzeTextQuality(pages);
+    const { language: suggestedLanguage, direction } =
+      detectLanguageAndDirection(pages);
 
     onProgress?.({
       phase: "done",
@@ -1245,6 +1745,9 @@ export async function extractPdfDocument(
       pages,
       suggestedTitle,
       suggestedAuthor,
+      suggestedLanguage,
+      direction,
+      textQuality,
       extractedCover,
     };
   } finally {
@@ -1256,12 +1759,17 @@ export async function extractPdfDocument(
  * Reads a user-uploaded custom cover image (JPEG or PNG) locally into a CoverImage.
  */
 export async function readCustomCoverImage(file: File): Promise<CoverImage> {
-  if (!/^image\/(jpeg|jpg|png)$/i.test(file.type) && !/\.(jpe?g|png)$/i.test(file.name)) {
+  if (
+    !/^image\/(jpeg|jpg|png)$/i.test(file.type) &&
+    !/\.(jpe?g|png)$/i.test(file.name)
+  ) {
     throw new Error("Please select a JPEG or PNG image for the cover.");
   }
 
   const mimeType: "image/jpeg" | "image/png" =
-    file.type === "image/png" || /\.png$/i.test(file.name) ? "image/png" : "image/jpeg";
+    file.type === "image/png" || /\.png$/i.test(file.name)
+      ? "image/png"
+      : "image/jpeg";
 
   const arrayBuffer = await file.arrayBuffer();
   const bytes = new Uint8Array(arrayBuffer);
@@ -1269,16 +1777,23 @@ export async function readCustomCoverImage(file: File): Promise<CoverImage> {
   const dataUrl = await new Promise<string>((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(String(reader.result || ""));
-    reader.onerror = () => reject(new Error("Could not read the selected cover image."));
+    reader.onerror = () =>
+      reject(new Error("Could not read the selected cover image."));
     reader.readAsDataURL(file);
   });
 
-  const dimensions = await new Promise<{ width: number; height: number }>((resolve) => {
-    const img = new Image();
-    img.onload = () => resolve({ width: img.naturalWidth || 1000, height: img.naturalHeight || 1600 });
-    img.onerror = () => resolve({ width: 1000, height: 1600 });
-    img.src = dataUrl;
-  });
+  const dimensions = await new Promise<{ width: number; height: number }>(
+    (resolve) => {
+      const img = new Image();
+      img.onload = () =>
+        resolve({
+          width: img.naturalWidth || 1000,
+          height: img.naturalHeight || 1600,
+        });
+      img.onerror = () => resolve({ width: 1000, height: 1600 });
+      img.src = dataUrl;
+    }
+  );
 
   return {
     bytes,

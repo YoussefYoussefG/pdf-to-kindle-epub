@@ -17,8 +17,10 @@ yarn-error.log*
 # env files
 .env*.local
 
-# generated pdf.js worker
+# generated pdf.js assets
 /public/pdf.worker.min.mjs
+/public/cmaps
+/public/standard_fonts
 
 # vercel
 .vercel

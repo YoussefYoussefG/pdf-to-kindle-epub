@@ -3,8 +3,8 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 @theme inline {
-  --font-sans: var(--font-inter), ui-sans-serif, system-ui, -apple-system, sans-serif;
-  --font-serif: var(--font-newsreader), ui-serif, Georgia, Cambria, serif;
+  --font-sans: var(--font-inter), var(--font-arabic-sans), ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-serif: var(--font-newsreader), var(--font-arabic-serif), ui-serif, Georgia, Cambria, serif;
 }
 
 :root {
@@ -28,6 +28,10 @@ body {
   color: #f5f0e8;
 }
 
+.locale-ar {
+  font-family: var(--font-arabic-sans), var(--font-inter), ui-sans-serif, system-ui, sans-serif;
+}
+
 /* Kindle-style editorial chapter preview */
 .kindle-preview {
   font-family: var(--font-serif);
@@ -41,6 +45,14 @@ body {
   color: #ebe4d8;
 }
 
+.kindle-preview[dir="rtl"] {
+  font-family: var(--font-arabic-serif), var(--font-newsreader), ui-serif, Georgia, serif;
+  font-size: 1.2rem;
+  line-height: 1.98;
+  direction: rtl;
+  text-align: right;
+}
+
 .kindle-preview h1 {
   font-size: 1.65rem;
   line-height: 1.24;
@@ -51,6 +63,12 @@ body {
   padding-bottom: 0.75rem;
   border-bottom: 1px solid #e5ddd0;
   color: #1c1917;
+}
+
+.kindle-preview[dir="rtl"] h1 {
+  letter-spacing: 0;
+  line-height: 1.5;
+  font-weight: 700;
 }
 
 .dark .kindle-preview h1 {
@@ -67,6 +85,11 @@ body {
   color: #1c1917;
 }
 
+.kindle-preview[dir="rtl"] h2 {
+  line-height: 1.55;
+  font-weight: 700;
+}
+
 .dark .kindle-preview h2 {
   color: #f5f0e8;
 }
@@ -77,9 +100,19 @@ body {
   hyphens: auto;
 }
 
+.kindle-preview[dir="rtl"] p {
+  text-align: right;
+  hyphens: none;
+}
+
 .kindle-preview p + p {
   margin-top: 0.55rem;
   text-indent: 1.25em;
+}
+
+.kindle-preview[dir="rtl"] p + p {
+  margin-top: 0.8rem;
+  text-indent: 0;
 }
 
 .kindle-preview h1 + p,
