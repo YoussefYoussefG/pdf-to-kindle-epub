@@ -1,3 +1,12 @@
+export const SITE_URL = (
+  process.env.NEXT_PUBLIC_SITE_URL || "https://pdf-to-kindle-epub.vercel.app"
+).replace(/\/+$/, "");
+
+export const SITE_NAME = "Folio";
+
+export const SITE_DESCRIPTION =
+  "Folio is a free, 100% private PDF to Kindle EPUB 3 converter that runs locally in your browser. Supports Arabic (RTL), English, scanned PDF OCR, ZIP batches, and Amazon Send to Kindle & KDP with zero uploads.";
+
 export const BUYMEACOFFEE_URL =
   process.env.NEXT_PUBLIC_BUYMEACOFFEE_URL ||
   "https://www.buymeacoffee.com/focuswithyoussef";

@@ -5,6 +5,7 @@ import {
   Inter,
   Newsreader,
 } from "next/font/google";
+import { SITE_DESCRIPTION, SITE_NAME, SITE_URL } from "@/lib/config";
 import "./globals.css";
 
 const inter = Inter({
@@ -36,9 +37,95 @@ const amiri = Amiri({
 });
 
 export const metadata: Metadata = {
-  title: "Folio — Private PDF to Kindle EPUB Converter",
-  description:
-    "Convert PDFs (Arabic & English) or PDF-only ZIP folders into clean, reflowable, Kindle-ready EPUB 3 files 100% locally in your browser. Zero uploads, zero ads.",
+  metadataBase: new URL(SITE_URL),
+  applicationName: SITE_NAME,
+  title: {
+    default: `${SITE_NAME} — Free Private PDF to Kindle EPUB Converter (Arabic & English)`,
+    template: `%s | ${SITE_NAME}`,
+  },
+  description: SITE_DESCRIPTION,
+  keywords: [
+    "Folio",
+    "Folio PDF to EPUB",
+    "Folio Kindle converter",
+    "PDF to Kindle EPUB",
+    "PDF to EPUB 3",
+    "Send to Kindle",
+    "Arabic PDF to EPUB",
+    "RTL EPUB converter",
+    "scanned PDF OCR to EPUB",
+    "free private PDF to EPUB",
+    "browser PDF to EPUB converter",
+    "تحويل PDF إلى EPUB",
+    "تحويل PDF إلى كيندل",
+    "فوليو",
+  ],
+  authors: [{ name: "Youssef" }],
+  creator: SITE_NAME,
+  publisher: SITE_NAME,
+  category: "Utilities",
+  alternates: {
+    canonical: "/",
+  },
+  openGraph: {
+    type: "website",
+    url: SITE_URL,
+    siteName: SITE_NAME,
+    title: `${SITE_NAME} — Free Private PDF to Kindle EPUB Converter`,
+    description: SITE_DESCRIPTION,
+    locale: "en_US",
+    alternateLocale: ["ar_EG"],
+  },
+  twitter: {
+    card: "summary_large_image",
+    title: `${SITE_NAME} — Free Private PDF to Kindle EPUB Converter`,
+    description: SITE_DESCRIPTION,
+  },
+  robots: {
+    index: true,
+    follow: true,
+    googleBot: {
+      index: true,
+      follow: true,
+      "max-image-preview": "large",
+      "max-snippet": -1,
+      "max-video-preview": -1,
+    },
+  },
+  verification: process.env.NEXT_PUBLIC_GOOGLE_SITE_VERIFICATION
+    ? { google: process.env.NEXT_PUBLIC_GOOGLE_SITE_VERIFICATION }
+    : undefined,
+};
+
+const structuredData = {
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "WebSite",
+      "@id": `${SITE_URL}/#website`,
+      name: SITE_NAME,
+      alternateName: ["Folio PDF to Kindle EPUB", "Folio Converter", "فوليو"],
+      url: SITE_URL,
+      inLanguage: ["en", "ar"],
+    },
+    {
+      "@type": "WebApplication",
+      "@id": `${SITE_URL}/#app`,
+      name: SITE_NAME,
+      url: SITE_URL,
+      description: SITE_DESCRIPTION,
+      applicationCategory: "UtilitiesApplication",
+      operatingSystem: "Any",
+      browserRequirements: "Requires JavaScript and WebAssembly",
+      isAccessibleForFree: true,
+      inLanguage: ["en", "ar"],
+      offers: {
+        "@type": "Offer",
+        price: "0",
+        priceCurrency: "USD",
+      },
+    },
+  ],
 };
 
 const themeInitScript = `
@@ -68,6 +155,10 @@ export default function RootLayout({
     >
       <head>
         <script dangerouslySetInnerHTML={{ __html: themeInitScript }} />
+        <script
+          type="application/ld+json"
+          dangerouslySetInnerHTML={{ __html: JSON.stringify(structuredData) }}
+        />
         <script
           data-name="BMC-Widget"
           data-cfasync="false"
