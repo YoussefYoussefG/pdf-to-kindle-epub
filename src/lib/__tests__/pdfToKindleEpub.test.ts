@@ -315,9 +315,7 @@ describe("Arabic NFKC normalization, Bidi isolation, quality guard, and OCR bina
     expect(segs.some((s) => s.isLtr && s.text === "Next.js 2026")).toBe(true);
 
     const rendered = renderSpansToXhtml([{ text: "ﻻ تدعم Next.js & 2026." }], true);
-    expect(rendered).toContain('<bdi dir="ltr">Next.js</bdi>');
-    expect(rendered).toContain("&amp;");
-    expect(rendered).toContain('<bdi dir="ltr">2026</bdi>');
+    expect(rendered).toContain('<bdi dir="ltr">Next.js &amp; 2026</bdi>.');
 
     // Verify full EPUB 3 XHTML packaging includes <bdi dir="ltr"> and RTL spine
     const arabicPage: ExtractedPage = {

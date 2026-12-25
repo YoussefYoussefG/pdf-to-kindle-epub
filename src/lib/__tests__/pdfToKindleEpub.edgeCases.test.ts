@@ -1,0 +1,432 @@
+import { describe, expect, it } from "vitest";
+import {
+  analyzeTextQuality,
+  buildKindleEpubZip,
+  escapeXml,
+  inferFontStyles,
+  mergeAdjacentSpans,
+  normalizeArabicText,
+  processPdfToChapters,
+  renderSpansToXhtml,
+  sanitizeXmlText,
+  splitPageIntoColumns,
+  wrapArabicBidiSegments,
+  type ConversionOptions,
+  type ExtractedPage,
+  type ExtractedPdfData,
+  type RawTextItem,
+} from "../pdfToKindleEpub";
+
+const DEFAULT_OPTS: ConversionOptions = {
+  stripHeadersFooters: true,
+  smartReflow: true,
+  autoChapters: true,
+  includeCover: false,
+};
+
+function makeItem(
+  overrides: Partial<RawTextItem> & { str: string }
+): RawTextItem {
+  const fontSize = overrides.fontSize ?? 12;
+  return {
+    x: 72,
+    y: 700,
+    width:
+      overrides.width ?? Math.max(4, overrides.str.length * fontSize * 0.5),
+    height: overrides.height ?? fontSize,
+    fontSize,
+    fontName: "Helvetica",
+    isBold: false,
+    isItalic: false,
+    isCode: false,
+    hasEOL: true,
+    dir: "ltr",
+    ...overrides,
+  };
+}
+
+function makeExtracted(
+  pages: ExtractedPage[],
+  overrides?: Partial<ExtractedPdfData>
+): ExtractedPdfData {
+  return {
+    fileName: "edge-cases.pdf",
+    fileSize: 4096,
+    pageCount: pages.length,
+    pages,
+    suggestedTitle: "Edge Cases",
+    suggestedAuthor: "Tester",
+    suggestedLanguage: "en",
+    direction: "ltr",
+    textQuality: {
+      status: "ok",
+      reasonCode: "ok",
+      readableChars: 500,
+      suspiciousRatio: 0,
+      corruptedPages: [],
+    },
+    extractedCover: null,
+    ...overrides,
+  };
+}
+
+describe("PDF-to-Kindle text-fidelity edge cases", () => {
+  it("1. preserves spaces when items have leading/trailing spaces, space-only items, or Arabic diacritics", () => {
+    const ltrPage: ExtractedPage = {
+      pageNumber: 1,
+      width: 612,
+      height: 792,
+      items: [
+        makeItem({ str: "This is ", x: 72, y: 700, width: 38 }),
+        makeItem({ str: "bold", x: 110, y: 700, width: 24, isBold: true }),
+        makeItem({ str: " text.", x: 134, y: 700, width: 28 }),
+        makeItem({ str: "Alpha", x: 72, y: 670, width: 30 }),
+        makeItem({ str: " ", x: 102, y: 670, width: 1 }),
+        makeItem({ str: "Beta", x: 103, y: 670, width: 25 }),
+      ],
+    };
+    const ltrBook = processPdfToChapters(makeExtracted([ltrPage]), DEFAULT_OPTS);
+    const ltrText = ltrBook.chapters[0].blocks.map((b) => b.text).join(" ");
+    expect(ltrText).toContain("This is bold text.");
+    expect(ltrText).toContain("Alpha Beta");
+
+    const rtlPage: ExtractedPage = {
+      pageNumber: 1,
+      width: 612,
+      height: 792,
+      items: [
+        makeItem({ str: "أَيْضًا", x: 300, y: 700, width: 35, dir: "rtl" }),
+        makeItem({ str: "في", x: 250, y: 700, width: 15, dir: "rtl" }),
+        makeItem({ str: "الكتاب", x: 200, y: 700, width: 35, dir: "rtl" }),
+      ],
+    };
+    const rtlBook = processPdfToChapters(
+      makeExtracted([rtlPage], { suggestedLanguage: "ar", direction: "rtl" }),
+      DEFAULT_OPTS
+    );
+    const rtlText = rtlBook.chapters[0].blocks.map((b) => b.text).join(" ");
+    expect(rtlText).toContain("أَيْضًا في الكتاب");
+  });
+
+  it("2. prevents OCR noisy/skewed line heights from exploding into bogus chapters", () => {
+    const pages: ExtractedPage[] = [1, 2].map((pageNumber) => ({
+      pageNumber,
+      width: 497,
+      height: 708,
+      items: [
+        // Real spaced heading
+        ...(pageNumber === 1
+          ? [
+              makeItem({
+                str: "الفصل الأول: مدخل",
+                x: 150,
+                y: 660,
+                width: 180,
+                fontSize: 16,
+                fontName: "ocr",
+                dir: "rtl",
+              }),
+            ]
+          : []),
+        // Slightly taller skewed body prose line (1.35x median!) — MUST NOT split chapter
+        makeItem({
+          str: "يتحدث هذا السطر الطويل عن فلسفة اللغة والتحليل النفسي في العصر الحديث.",
+          x: 60,
+          y: 620,
+          width: 380,
+          fontSize: 14.9,
+          fontName: "ocr",
+          dir: "rtl",
+        }),
+        makeItem({
+          str: "وتستمر الفقرة نفسها بشكل طبيعي دون أي انقطاع أو تقسيم خاطئ للفصل.",
+          x: 60,
+          y: 600,
+          width: 380,
+          fontSize: 11,
+          fontName: "ocr",
+          dir: "rtl",
+        }),
+        makeItem({
+          str: "السطر الثالث يثبت أن متوسط حجم الخط المستقر يحمي الفهرس من الضوضاء.",
+          x: 60,
+          y: 580,
+          width: 380,
+          fontSize: 11,
+          fontName: "ocr",
+          dir: "rtl",
+        }),
+        makeItem({
+          str: "السطر الرابع يكمل الفكرة نفسها داخل الفصل الواحد دون أي أخطاء.",
+          x: 60,
+          y: 560,
+          width: 380,
+          fontSize: 11,
+          fontName: "ocr",
+          dir: "rtl",
+        }),
+      ],
+    }));
+
+    const book = processPdfToChapters(
+      makeExtracted(pages, { suggestedLanguage: "ar", direction: "rtl" }),
+      DEFAULT_OPTS
+    );
+    expect(book.stats.chapterCount).toBe(1);
+    expect(book.chapters[0].title).toContain("الفصل الأول");
+  });
+
+  it("3. does not scramble single-column pages with split headers/footers or TOC rows into 2 columns", () => {
+    const singleColWithSplitHeader: ExtractedPage = {
+      pageNumber: 1,
+      width: 612,
+      height: 792,
+      items: [
+        // Split header (inside top 10% margin)
+        makeItem({ str: "My Great Book", x: 72, y: 760, width: 90, fontSize: 10 }),
+        makeItem({ str: "12", x: 510, y: 760, width: 20, fontSize: 10 }),
+        // Normal body lines with a couple of short endings
+        makeItem({ str: "First full body line runs across most of the page width nicely.", x: 72, y: 680, width: 450 }),
+        makeItem({ str: "Short ending.", x: 72, y: 660, width: 80 }),
+        makeItem({ str: "Second full body line also runs across the entire width cleanly.", x: 72, y: 630, width: 450 }),
+        makeItem({ str: "Another end.", x: 72, y: 610, width: 80 }),
+        makeItem({ str: "Third full body line keeps reading order intact without splitting.", x: 72, y: 580, width: 450 }),
+        // Split footer (inside bottom 10% margin)
+        makeItem({ str: "Author Name", x: 72, y: 40, width: 90, fontSize: 10 }),
+        makeItem({ str: "2026", x: 500, y: 40, width: 30, fontSize: 10 }),
+      ],
+    };
+
+    const groups = splitPageIntoColumns(singleColWithSplitHeader, false);
+    expect(groups.some((g) => g.columnCount === 2)).toBe(false);
+
+    // TOC page (wide title left, narrow page number right) must NOT split
+    const tocPage: ExtractedPage = {
+      pageNumber: 2,
+      width: 612,
+      height: 792,
+      items: [1, 2, 3, 4, 5].flatMap((n) => [
+        makeItem({ str: `Chapter ${n} Introduction`, x: 72, y: 680 - n * 24, width: 160 }),
+        makeItem({ str: `${n * 10}`, x: 500, y: 680 - n * 24, width: 20 }),
+      ]),
+    };
+    const tocGroups = splitPageIntoColumns(tocPage, false);
+    expect(tocGroups.some((g) => g.columnCount === 2)).toBe(false);
+  });
+
+  it("4. normalizes Arabic PF diacritics without mid-word spaces, reverses visual PF Arabic, decomposes Latin ligatures, strips tatweels, and repairs Win1252 mojibake", () => {
+    // Presentation form shadda+fatha U+FC60 must NOT inject a space before combining marks
+    expect(normalizeArabicText("مُحَم\uFC60د")).toBe("مُحَمَّد");
+
+    // Latin ligatures
+    expect(normalizeArabicText("di\uFB00erent \uFB02ow \uFB01le")).toBe(
+      "different flow file"
+    );
+
+    // Justification tatweels between Arabic letters
+    expect(normalizeArabicText("الـــــدولـــــة")).toBe("الدولة");
+
+    // Windows-1252 mojibake (note „ is U+201E) even next to em-dash
+    expect(normalizeArabicText("Ø§Ù„ — test")).toContain("ال");
+
+    // Visually reversed Arabic Presentation Forms ("مﻼﺴﻟا" -> "السلام")
+    expect(normalizeArabicText("\uFEE1\uFEFC\uFEB4\uFEDF\uFE8D")).toBe("السلام");
+
+    // Invisible zero-width controls & non-standard spaces
+    expect(normalizeArabicText("word\u200B\u2060\u061Cone")).toBe("wordone");
+  });
+
+  it("5. strips illegal XML 1.0 chars, U+FFFE/U+FFFF, and lone UTF-16 surrogates while preserving valid emoji pairs", () => {
+    const dirty = "Hello\x00\uFFFE\uFFFF\uD800world\uDC00! 😀";
+    expect(sanitizeXmlText(dirty)).toBe("Helloworld! 😀");
+    expect(escapeXml("A & \uD800B\uFFFF")).toBe("A &amp; B");
+  });
+
+  it("6. de-hyphenates soft-hyphenated words, accented Latin wraps, and uppercase wrapped headings", () => {
+    const page: ExtractedPage = {
+      pageNumber: 1,
+      width: 612,
+      height: 792,
+      items: [
+        makeItem({ str: "This paragraph demonstrates a con\u00AD", x: 72, y: 700, width: 420 }),
+        makeItem({ str: "tinuous soft hyphen wrap and élé-", x: 72, y: 684, width: 420 }),
+        makeItem({ str: "ment wrap cleanly.", x: 72, y: 668, width: 120 }),
+      ],
+    };
+
+    const book = processPdfToChapters(makeExtracted([page]), DEFAULT_OPTS);
+    expect(book.chapters[0].blocks[0].text).toBe(
+      "This paragraph demonstrates a continuous soft hyphen wrap and élément wrap cleanly."
+    );
+    expect(book.chapters[0].blocks[0].text).not.toContain("\u00AD");
+  });
+
+  it("7. handles Arabic year suffixes without false OCR triggers and recognizes Arabic chapter keywords", () => {
+    const page: ExtractedPage = {
+      pageNumber: 1,
+      width: 612,
+      height: 792,
+      items: [
+        makeItem({ str: "الفصل الأول: البداية", x: 200, y: 700, width: 180, fontSize: 16, isBold: true, dir: "rtl" }),
+        makeItem({ str: "شهد عام 1953م وعام 1968م وعام 2026م تحولات فكرية كبرى في الفلسفة.", x: 72, y: 650, width: 450, dir: "rtl" }),
+        makeItem({ str: "وفي عام 1445ه صدرت طبعات جديدة من هذه الكتب المهمة.", x: 72, y: 630, width: 420, dir: "rtl" }),
+      ],
+    };
+
+    expect(analyzeTextQuality([page]).status).toBe("ok");
+    const book = processPdfToChapters(
+      makeExtracted([page], { suggestedLanguage: "ar", direction: "rtl" }),
+      DEFAULT_OPTS
+    );
+    expect(book.chapters[0].blocks[0].type).toBe("h1");
+  });
+
+  it("8. keeps separated Arabic-Indic & ASCII digits LTR and wraps accented Latin names/phrases in single <bdi>", () => {
+    const rtlDigitsPage: ExtractedPage = {
+      pageNumber: 1,
+      width: 612,
+      height: 792,
+      items: [
+        makeItem({ str: "عام", x: 220, y: 700, width: 25, dir: "rtl" }),
+        makeItem({ str: "١", x: 180, y: 700, width: 6, dir: "rtl" }),
+        makeItem({ str: "٩", x: 186, y: 700, width: 6, dir: "rtl" }),
+        makeItem({ str: "٥", x: 192, y: 700, width: 6, dir: "rtl" }),
+        makeItem({ str: "٣", x: 198, y: 700, width: 6, dir: "rtl" }),
+      ],
+    };
+    const book = processPdfToChapters(
+      makeExtracted([rtlDigitsPage], { suggestedLanguage: "ar", direction: "rtl" }),
+      DEFAULT_OPTS
+    );
+    expect(book.chapters[0].blocks[0].text).toContain("١٩٥٣");
+
+    const segs = wrapArabicBidiSegments("انظر كتاب Écrits (Jacques Lacan, 1953) للمؤلف.");
+    expect(segs.some((s) => s.isLtr && s.text.includes("Écrits"))).toBe(true);
+    expect(segs.some((s) => s.isLtr && s.text.includes("Jacques Lacan, 1953"))).toBe(true);
+  });
+
+  it("9. keeps English-heavy Arabic lines in RTL order and avoids extra spaces inside Arabic parens", () => {
+    const page: ExtractedPage = {
+      pageNumber: 1,
+      width: 612,
+      height: 792,
+      items: [
+        makeItem({ str: ")", x: 100, y: 700, width: 4, dir: "rtl" }),
+        makeItem({ str: "1953", x: 104, y: 700, width: 24, dir: "ltr" }),
+        makeItem({ str: "(", x: 128, y: 700, width: 4, dir: "rtl" }),
+        makeItem({ str: "عام", x: 140, y: 700, width: 20, dir: "rtl" }),
+      ],
+    };
+    const book = processPdfToChapters(
+      makeExtracted([page], { suggestedLanguage: "ar", direction: "rtl" }),
+      DEFAULT_OPTS
+    );
+    expect(book.chapters[0].blocks[0].text).not.toContain("( 1953 )");
+    expect(book.chapters[0].blocks[0].text).toContain("(1953)");
+  });
+
+  it("10. preserves novel dialogue em-dashes, detects bold numbered chapters, and avoids false blockquotes on centered text or 2em dialogue", () => {
+    const page: ExtractedPage = {
+      pageNumber: 1,
+      width: 612,
+      height: 792,
+      items: [
+        makeItem({ str: "1. The Beginning", x: 72, y: 730, width: 160, fontSize: 18, isBold: true }),
+        makeItem({ str: "— Are you ready to leave now? he asked quietly.", x: 72, y: 690, width: 280 }),
+        makeItem({ str: "Normal full paragraph line fills the entire column margin properly here.", x: 72, y: 660, width: 450 }),
+        makeItem({ str: "Second normal paragraph line also aligns right along the left margin.", x: 72, y: 644, width: 450 }),
+        // Centered short dedication
+        makeItem({ str: "For Sarah.", x: 260, y: 600, width: 80 }),
+        // Two consecutive short 1-line dialogue paragraphs with 2em indent (24pt)
+        makeItem({ str: "“Yes,” she said.", x: 96, y: 560, width: 100 }),
+        makeItem({ str: "“Let us go.”", x: 96, y: 544, width: 80 }),
+      ],
+    };
+    const book = processPdfToChapters(makeExtracted([page]), DEFAULT_OPTS);
+    expect(book.chapters[0].blocks[0].type).toBe("h1");
+    expect(book.chapters[0].blocks.some((b) => b.type === "ul")).toBe(false);
+    expect(book.chapters[0].blocks.some((b) => b.type === "ol")).toBe(false);
+    expect(book.chapters[0].blocks.some((b) => b.type === "blockquote")).toBe(false);
+  });
+
+  it("11. protects body Chapter 1/2/3 from header stripping and does not strip English words like 'did' or 'civil'", () => {
+    const pages: ExtractedPage[] = [1, 2, 3].map((n) => ({
+      pageNumber: n,
+      width: 612,
+      height: 792,
+      items: [
+        makeItem({ str: `Chapter ${n}`, x: 72, y: 620, width: 120, fontSize: 16, isBold: true }),
+        makeItem({ str: "Some body text on this page keeps everything readable.", x: 72, y: 580, width: 320 }),
+        ...(n === 1
+          ? [makeItem({ str: "civil", x: 72, y: 760, width: 30, fontSize: 10 })]
+          : []),
+      ],
+    }));
+    const book = processPdfToChapters(makeExtracted(pages), DEFAULT_OPTS);
+    const flat = book.chapters.flatMap((c) => c.blocks.map((b) => b.text)).join(" ");
+    expect(flat).toContain("Chapter 1");
+    expect(flat).toContain("Chapter 2");
+    expect(flat).toContain("Chapter 3");
+    expect(flat).toContain("civil");
+  });
+
+  it("12. deduplicates faux-bold overlapping items, stitches drop caps, and keeps MonotypeCorsiva out of <code>", () => {
+    expect(inferFontStyles("MonotypeCorsiva").code).toBe(false);
+    expect(inferFontStyles("MonotypeGaramond").code).toBe(false);
+    expect(inferFontStyles("CourierNew").code).toBe(true);
+    expect(inferFontStyles("CMBX10").bold).toBe(true);
+    expect(inferFontStyles("CMTI10").italic).toBe(true);
+
+    const page: ExtractedPage = {
+      pageNumber: 1,
+      width: 612,
+      height: 792,
+      items: [
+        // Faux-bold duplicate drawn twice with 0.4pt offset
+        makeItem({ str: "Preface", x: 72.0, y: 700, width: 60, fontSize: 16 }),
+        makeItem({ str: "Preface", x: 72.4, y: 700, width: 60, fontSize: 16 }),
+        // Normal body line 1 missing drop-cap "O"
+        makeItem({ str: "nce upon a time there lived a curious reader.", x: 102, y: 650, width: 300, fontSize: 12 }),
+        // Line 2 with giant drop-cap "O"
+        makeItem({ str: "O", x: 72, y: 634, width: 24, fontSize: 30 }),
+        makeItem({ str: "She loved clean Kindle books.", x: 102, y: 634, width: 200, fontSize: 12 }),
+      ],
+    };
+    const book = processPdfToChapters(makeExtracted([page]), DEFAULT_OPTS);
+    const flat = book.chapters.flatMap((c) => c.blocks.map((b) => b.text)).join(" ");
+    expect(flat).toContain("Preface");
+    expect(flat).not.toContain("PrefacePreface");
+    expect(flat).toContain("Once upon a time");
+  });
+
+  it("13. collapses duplicate boundary spaces across styled spans and avoids mid-sentence break on '(Smith 2020)'", async () => {
+    const merged = mergeAdjacentSpans([
+      { text: "hello ", italic: true },
+      { text: " world", bold: true },
+    ]);
+    expect(renderSpansToXhtml(merged, false)).toBe(
+      "<em>hello </em><strong>world</strong>"
+    );
+
+    const page: ExtractedPage = {
+      pageNumber: 1,
+      width: 612,
+      height: 792,
+      items: [
+        makeItem({ str: "The author (Smith 2020)", x: 72, y: 700, width: 160 }),
+        makeItem({ str: "argued that clean typography improves reading speed.", x: 72, y: 684, width: 380 }),
+      ],
+    };
+    const book = processPdfToChapters(makeExtracted([page]), DEFAULT_OPTS);
+    expect(book.chapters[0].blocks.length).toBe(1);
+    expect(book.chapters[0].blocks[0].text).toContain("(Smith 2020) argued");
+
+    const zip = buildKindleEpubZip(
+      book,
+      { title: "Clean & Valid", author: "Tester", language: "en" },
+      null
+    );
+    const css = await zip.file("OEBPS/styles.css")!.async("string");
+    expect(css).toContain("overflow-wrap: break-word;");
+  });
+});
