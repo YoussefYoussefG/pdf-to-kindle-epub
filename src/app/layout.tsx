@@ -74,7 +74,7 @@ export default function RootLayout({
           src="https://cdnjs.buymeacoffee.com/1.0.0/widget.prod.min.js"
           data-id="focuswithyoussef"
           data-description="Support me on Buy me a coffee!"
-          data-message="Thank you For you Support! Really Appreciated !"
+          data-message=""
           data-color="#5F7FFF"
           data-position="Right"
           data-x_margin="18"

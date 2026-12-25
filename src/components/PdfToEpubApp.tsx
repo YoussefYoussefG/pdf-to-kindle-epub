@@ -1239,9 +1239,10 @@ export function PdfToEpubApp() {
       </main>
 
       <footer className="border-t border-[#E5DDD0]/80 py-5 text-center text-xs text-[#8A8178] dark:border-[#2E2924] dark:text-[#78716C]">
-        <SupportNotice uiLocale={locale} userPickedLocale={userPickedLocale} />
-        <p>{strings.footerText}</p>
+        {strings.footerText}
       </footer>
+
+      <SupportNotice uiLocale={locale} userPickedLocale={userPickedLocale} />
     </div>
   );
 }
