@@ -27,7 +27,10 @@ interface ChapterPreviewProps {
   textQuality: TextQualityReport;
   strings: UiStrings;
   onRunOcr?: () => void;
+  onCancelOcr?: () => void;
   isOcrRunning?: boolean;
+  usedOcr?: boolean;
+  ocrNotice?: string | null;
 }
 
 function renderInlineSpans(
@@ -64,7 +67,10 @@ export function ChapterPreview({
   textQuality,
   strings,
   onRunOcr,
+  onCancelOcr,
   isOcrRunning = false,
+  usedOcr = false,
+  ocrNotice = null,
 }: ChapterPreviewProps) {
   const [showToc, setShowToc] = useState(false);
   const firstChapter = book.chapters[0];
@@ -86,6 +92,12 @@ export function ChapterPreview({
           {isRtl && (
             <span className="rounded-full bg-[#9A3412]/10 px-2 py-0.5 text-[10px] font-semibold text-[#9A3412] dark:bg-[#EA580C]/15 dark:text-[#FDBA74]">
               RTL
+            </span>
+          )}
+          {usedOcr && textQuality.status === "ok" && (
+            <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-800 dark:bg-emerald-500/20 dark:text-emerald-300">
+              <ScanText className="h-3 w-3" />
+              {strings.ocrRecoveredBadge}
             </span>
           )}
         </div>
@@ -124,31 +136,49 @@ export function ChapterPreview({
               <p className="leading-relaxed">
                 {textQuality.status === "scanned"
                   ? strings.scannedReason
+                  : textQuality.reasonCode === "arabic_ligature_ascii_collision"
+                  ? strings.arabicLigatureReason
                   : strings.corruptedReason}
               </p>
+              {ocrNotice && isOcrRunning && (
+                <p className="text-[11px] font-medium text-[#9A3412] dark:text-[#FDBA74]">
+                  {ocrNotice}
+                </p>
+              )}
               <p className="text-[11px] opacity-85">
                 {strings.antiHallucinationNote}
               </p>
-              {onRunOcr && (
-                <button
-                  type="button"
-                  onClick={onRunOcr}
-                  disabled={isOcrRunning}
-                  className="mt-1 inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-[#9A3412] px-3 py-1.5 text-[11px] font-semibold text-white transition-colors hover:bg-[#7C2D12] disabled:cursor-not-allowed disabled:opacity-60 dark:bg-[#C2410C] dark:hover:bg-[#9A3412]"
-                >
-                  {isOcrRunning ? (
-                    <>
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      {strings.runningOcrButton}
-                    </>
-                  ) : (
-                    <>
-                      <ScanText className="h-3.5 w-3.5" />
-                      {strings.runOcrButton}
-                    </>
-                  )}
-                </button>
-              )}
+              <div className="mt-1 flex flex-wrap items-center gap-2">
+                {onRunOcr && (
+                  <button
+                    type="button"
+                    onClick={onRunOcr}
+                    disabled={isOcrRunning}
+                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-[#9A3412] px-3 py-1.5 text-[11px] font-semibold text-white transition-colors hover:bg-[#7C2D12] disabled:cursor-not-allowed disabled:opacity-60 dark:bg-[#C2410C] dark:hover:bg-[#9A3412]"
+                  >
+                    {isOcrRunning ? (
+                      <>
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        {strings.runningOcrButton}
+                      </>
+                    ) : (
+                      <>
+                        <ScanText className="h-3.5 w-3.5" />
+                        {strings.runOcrButton}
+                      </>
+                    )}
+                  </button>
+                )}
+                {isOcrRunning && onCancelOcr && (
+                  <button
+                    type="button"
+                    onClick={onCancelOcr}
+                    className="inline-flex cursor-pointer items-center rounded-lg border border-amber-800/30 bg-white/80 px-3 py-1.5 text-[11px] font-medium text-amber-950 transition-colors hover:bg-white dark:border-amber-300/30 dark:bg-[#231F1B] dark:text-amber-100"
+                  >
+                    {strings.cancelOcrButton}
+                  </button>
+                )}
+              </div>
             </div>
           </div>
         </div>

@@ -55,7 +55,13 @@ function makeExtracted(
     suggestedAuthor: "Test Author",
     suggestedLanguage: "en",
     direction: "ltr",
-    textQuality: { status: "ok", readableChars: 500, suspiciousRatio: 0 },
+    textQuality: {
+      status: "ok",
+      reasonCode: "ok",
+      readableChars: 500,
+      suspiciousRatio: 0,
+      corruptedPages: [],
+    },
     extractedCover: null,
     ...overrides,
   };
@@ -341,17 +347,22 @@ describe("Arabic NFKC normalization, Bidi isolation, quality guard, and OCR bina
   });
 
   it("flags scanned and corrupted encodings accurately and binarizes OCR pixels to pure black/white", () => {
-    expect(analyzeTextQuality([{ pageNumber: 1, width: 600, height: 800, items: [] }]).status).toBe("scanned");
-    expect(
-      analyzeTextQuality([
-        {
-          pageNumber: 1,
-          width: 600,
-          height: 800,
-          items: [makeItem({ str: "\uE001\uE002\uE003\uFFFD\uFFFD\uE004\uE005" })],
-        },
-      ]).status
-    ).toBe("corrupted_encoding");
+    const scannedReport = analyzeTextQuality([
+      { pageNumber: 1, width: 600, height: 800, items: [] },
+    ]);
+    expect(scannedReport.status).toBe("scanned");
+    expect(scannedReport.reasonCode).toBe("scanned");
+
+    const puaReport = analyzeTextQuality([
+      {
+        pageNumber: 1,
+        width: 600,
+        height: 800,
+        items: [makeItem({ str: "\uE001\uE002\uE003\uFFFD\uFFFD\uE004\uE005" })],
+      },
+    ]);
+    expect(puaReport.status).toBe("corrupted_encoding");
+    expect(puaReport.reasonCode).toBe("pua_or_replacement");
 
     // 4-pixel RGBA image: 2 dark gray text pixels, 2 light off-white background pixels
     const pixels = new Uint8ClampedArray([
@@ -365,5 +376,53 @@ describe("Arabic NFKC normalization, Bidi isolation, quality guard, and OCR bina
     expect(threshold).toBeLessThanOrEqual(220);
     expect(Array.from(pixels.slice(0, 4))).toEqual([0, 0, 0, 255]);
     expect(Array.from(pixels.slice(12, 16))).toEqual([255, 255, 255, 255]);
+  });
+
+  it("detects Arabic ligature-to-ASCII collision corruption (InDesign/custom Arabic fonts)", () => {
+    const corruptedPage: ExtractedPage = {
+      pageNumber: 1,
+      width: 600,
+      height: 800,
+      items: [
+        makeItem({ str: "تصميم قديم 9", y: 740, dir: "rtl" }),
+        makeItem({ str: "نبذة", y: 715, dir: "rtl" }),
+        makeItem({ str: "ت58 ز 4 563 يسيا ماكورماك كواحدة من أجرأ", y: 690, dir: "rtl" }),
+        makeItem({ str: "I B الـصوات الـFعاDة CA حقل", y: 665, dir: "rtl" }),
+        makeItem({ str: "الفلسفة القارية وأخSقيات الـQيوان والنظرية النقدية، A وK", y: 640, dir: "rtl" }),
+        makeItem({ str: "I فيلسوفة وYتبة 3 أس8الية الـصل ارتبط مسارها", y: 615, dir: "rtl" }),
+        makeItem({ str: "I B ا Y J د^ بتدريس الفلسفة القارية CA جامعة", y: 590, dir: "rtl" }),
+        makeItem({ str: "B أh5 ليا BA راسك f5e دينة Yم58 يدجال58 يطانية، إ` جانب حضورها الفاعل داخل I دوا4 النشاط AI البيx", y: 565, dir: "rtl" }),
+      ],
+    };
+
+    const report = analyzeTextQuality([corruptedPage]);
+    expect(report.status).toBe("corrupted_encoding");
+    expect(report.reasonCode).toBe("arabic_ligature_ascii_collision");
+    expect(report.corruptedPages).toContain(1);
+  });
+
+  it("does NOT falsely flag clean bilingual Arabic + English prose with URLs and numbers", () => {
+    const cleanBilingualPage: ExtractedPage = {
+      pageNumber: 1,
+      width: 600,
+      height: 800,
+      items: [
+        makeItem({
+          str: "يدعم التطبيق أيضًا الكلمات الإنجليزية والأرقام داخل الجملة العربية مثل Next.js 2026 و API و AI عبر https://example.com بصورة واضحة",
+          y: 700,
+          dir: "rtl",
+        }),
+        makeItem({
+          str: "تم بناء معيار EPUB 3 ليعمل بكفاءة مع أجهزة Kindle وتطبيقات القراءة الحديثة في عام 2026م دون أي تشويه للنص.",
+          y: 675,
+          dir: "rtl",
+        }),
+      ],
+    };
+
+    const report = analyzeTextQuality([cleanBilingualPage]);
+    expect(report.status).toBe("ok");
+    expect(report.reasonCode).toBe("ok");
+    expect(report.corruptedPages).toEqual([]);
   });
 });

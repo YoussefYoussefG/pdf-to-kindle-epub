@@ -41,11 +41,26 @@ export interface CoverImage {
   height: number;
 }
 
+export type TextQualityReasonCode =
+  | "ok"
+  | "scanned"
+  | "pua_or_replacement"
+  | "mojibake"
+  | "arabic_ligature_ascii_collision";
+
 export interface TextQualityReport {
   status: "ok" | "scanned" | "corrupted_encoding";
+  reasonCode: TextQualityReasonCode;
   readableChars: number;
   suspiciousRatio: number;
+  corruptedPages: number[];
   reason?: string;
+}
+
+export interface OcrOptions {
+  languages?: string[];
+  signal?: AbortSignal;
+  onProgress?: (progress: ExtractionProgress) => void;
 }
 
 export interface ExtractedPdfData {
@@ -163,6 +178,22 @@ const ARABIC_MARK_ONLY_RE = /^[\u064B-\u065F\u0670]+$/;
 
 // Common UTF-8 Arabic byte prefixes mis-decoded as Latin-1 (e.g., "Ø§Ù„")
 const ARABIC_MOJIBAKE_RE = /(?:[\u00D8\u00D9][\u0080-\u00BF]){2,}/;
+
+// Detects Arabic letters (incl. tatweel U+0640) directly glued (zero space) to ASCII
+// letters, digits, or stray encoding symbols (characteristic of Adobe InDesign / custom
+// Arabic PDF fonts whose /ToUnicode table maps Arabic ligatures to ASCII codes).
+const ARABIC_ASCII_GLUE_RE =
+  /[\u0621-\u064A\u066E-\u06D3\u06FA-\u06FF][A-Za-z0-9^`~|\\]|[A-Za-z0-9^`~|\\][\u0621-\u064A\u066E-\u06D3\u06FA-\u06FF]/g;
+
+// Short mixed Latin+digit tokens (e.g. "h5", "f5e", "4a") excluding common acronyms/versions.
+const MIXED_ASCII_GARBAGE_TOKEN_RE =
+  /^(?=[A-Za-z0-9]{2,5}$)(?=.*[A-Za-z])(?=.*[0-9])[A-Za-z0-9]+$/;
+const ALLOWED_ALNUM_ACRONYM_RE =
+  /^(?:[vV]\d+|[Hh][1-6]|[23][Dd]|[458][KkGg]|[Ss]3|[Ee][Cc]2|[Ww]3[Cc])$/;
+const STRAY_ENCODING_SYMBOL_RE = /[\^`~|\\]/;
+const ARABIC_YEAR_SUFFIX_RE = /\b(?:1[0-9]{3}|20[0-9]{2})[مه]\b/g;
+const URL_LIKE_RE = /(?:https?:\/\/|www\.)\S+/gi;
+const EMAIL_LIKE_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
 
 const RTL_LANG_PREFIXES = [
   "ar",
@@ -517,6 +548,99 @@ function countMatches(text: string, re: RegExp): number {
 }
 
 /**
+ * Detects broken Arabic PDF font /ToUnicode tables where Arabic ligatures and glyphs
+ * are mapped to raw ASCII letters, digits, or symbols (e.g. "ت58", "وأخSقيات",
+ * "الـQيوان", "القارية CA جامعة", "أh5 ليا", "إ` جانب").
+ *
+ * Uses strict zero-space glue + suspicious token rules so genuine bilingual Arabic +
+ * English prose (e.g. "Next.js 2026", "EPUB 3", "API", "AI", URLs) has zero false positives.
+ */
+function detectArabicLigatureCorruption(pages: ExtractedPage[]): number[] {
+  const corruptedPages: number[] = [];
+
+  for (const page of pages) {
+    if (page.items.length === 0) continue;
+
+    let pageArabicChars = 0;
+    for (const item of page.items) {
+      const normalized = normalizeArabicText(item.str);
+      pageArabicChars += countMatches(normalized, ARABIC_LETTER_RE);
+    }
+    if (pageArabicChars < 15) continue;
+
+    const lines = groupItemsIntoVisualLines(page, {
+      columnIndex: 0,
+      columnCount: 1,
+      items: page.items,
+      boundsLeft: 0,
+      boundsRight: page.width > 0 ? page.width : 612,
+    });
+
+    let arabicWords = 0;
+    let glueHits = 0;
+    let garbageTokens = 0;
+
+    for (const line of lines) {
+      const cleaned = line.text
+        .replace(URL_LIKE_RE, " ")
+        .replace(EMAIL_LIKE_RE, " ")
+        .replace(ARABIC_YEAR_SUFFIX_RE, " ");
+
+      const lineArabicChars = countMatches(cleaned, ARABIC_LETTER_RE);
+      if (lineArabicChars === 0) continue;
+
+      const tokens = cleaned
+        .split(/\s+/)
+        .map((t) => t.replace(/^[.,:;!?()[\]{}"'«»،؛؟]+|[.,:;!?()[\]{}"'«»،؛؟]+$/g, ""))
+        .filter((t) => t.length > 0);
+
+      for (const token of tokens) {
+        if (ARABIC_LETTER_RE.test(token)) {
+          ARABIC_LETTER_RE.lastIndex = 0;
+          arabicWords += 1;
+        }
+        ARABIC_LETTER_RE.lastIndex = 0;
+
+        // 1. Mid-word zero-space Arabic <-> ASCII/symbol glue
+        const tokenGlue = countMatches(token, ARABIC_ASCII_GLUE_RE);
+        if (tokenGlue > 0) {
+          glueHits += tokenGlue;
+          continue;
+        }
+
+        // 2. Suspicious standalone ASCII garbage tokens inside Arabic lines
+        if (lineArabicChars >= 3) {
+          if (STRAY_ENCODING_SYMBOL_RE.test(token)) {
+            garbageTokens += 1;
+          } else if (/^[A-Za-z]$/.test(token)) {
+            garbageTokens += 1;
+          } else if (
+            MIXED_ASCII_GARBAGE_TOKEN_RE.test(token) &&
+            !ALLOWED_ALNUM_ACRONYM_RE.test(token)
+          ) {
+            garbageTokens += 1;
+          }
+        }
+      }
+    }
+
+    if (arabicWords === 0) continue;
+    const glueRatio = glueHits / arabicWords;
+    const combinedRatio = (glueHits + garbageTokens) / arabicWords;
+
+    const isCorrupted =
+      (glueHits >= 3 && glueRatio >= 0.04) ||
+      (glueHits >= 2 && glueHits + garbageTokens >= 5 && combinedRatio >= 0.12);
+
+    if (isCorrupted) {
+      corruptedPages.push(page.pageNumber);
+    }
+  }
+
+  return corruptedPages;
+}
+
+/**
  * Detects whether extracted PDF text is readable Unicode, an image-only scan,
  * or corrupted non-Unicode font encoding (so Folio never exports hallucinated/garbled text).
  */
@@ -556,12 +680,15 @@ export function analyzeTextQuality(pages: ExtractedPage[]): TextQualityReport {
 
   const suspiciousChars = puaChars + replacementChars;
   const suspiciousRatio = suspiciousChars / Math.max(1, totalNonSpace);
+  const allPageNumbers = pages.map((p) => p.pageNumber);
 
   if (totalNonSpace === 0) {
     return {
       status: "scanned",
+      reasonCode: "scanned",
       readableChars,
       suspiciousRatio: 1,
+      corruptedPages: allPageNumbers,
       reason:
         "No embedded Unicode text layer was found (likely a scanned image-only PDF).",
     };
@@ -569,32 +696,67 @@ export function analyzeTextQuality(pages: ExtractedPage[]): TextQualityReport {
 
   if (
     suspiciousRatio >= 0.08 ||
-    (replacementChars >= 5 && suspiciousRatio >= 0.03) ||
-    mojibakeHits >= 3
+    (replacementChars >= 5 && suspiciousRatio >= 0.03)
   ) {
     return {
       status: "corrupted_encoding",
+      reasonCode: "pua_or_replacement",
       readableChars,
       suspiciousRatio: Number(suspiciousRatio.toFixed(3)),
+      corruptedPages: allPageNumbers,
       reason:
         "Corrupted or non-Unicode font encoding detected (missing ToUnicode CMap).",
+    };
+  }
+
+  if (mojibakeHits >= 3) {
+    return {
+      status: "corrupted_encoding",
+      reasonCode: "mojibake",
+      readableChars,
+      suspiciousRatio: Number(suspiciousRatio.toFixed(3)),
+      corruptedPages: allPageNumbers,
+      reason:
+        "Corrupted UTF-8/Latin-1 mojibake text encoding detected in the PDF text layer.",
     };
   }
 
   if (readableChars < 3) {
     return {
       status: "scanned",
+      reasonCode: "scanned",
       readableChars,
       suspiciousRatio: 1,
+      corruptedPages: allPageNumbers,
       reason:
         "No embedded Unicode text layer was found (likely a scanned image-only PDF).",
     };
   }
 
+  const arabicLigaturePages = detectArabicLigatureCorruption(pages);
+  if (arabicLigaturePages.length > 0) {
+    return {
+      status: "corrupted_encoding",
+      reasonCode: "arabic_ligature_ascii_collision",
+      readableChars,
+      suspiciousRatio: Number(
+        Math.max(
+          suspiciousRatio,
+          arabicLigaturePages.length / Math.max(1, pages.length)
+        ).toFixed(3)
+      ),
+      corruptedPages: arabicLigaturePages,
+      reason:
+        "Broken Arabic PDF font encoding detected: Arabic ligatures are mapped to random ASCII letters and numbers inside words (common in Adobe InDesign/legacy Arabic PDFs). Recover cleanly using High-DPI local OCR.",
+    };
+  }
+
   return {
     status: "ok",
+    reasonCode: "ok",
     readableChars,
     suspiciousRatio: Number(suspiciousRatio.toFixed(3)),
+    corruptedPages: [],
   };
 }
 
@@ -2682,18 +2844,40 @@ export async function extractPdfDocument(
   }
 }
 
+function createAbortError(): Error {
+  const err = new Error("OCR was cancelled.");
+  err.name = "AbortError";
+  return err;
+}
+
 /**
  * High-DPI local OCR extraction using Tesseract.js (2.5x canvas scale ~250-300 DPI)
  * with grayscale + contrast + Otsu adaptive threshold binarization.
+ * Maps real Tesseract line bounding boxes back to PDF point coordinates so headings,
+ * paragraph gaps, and margins are preserved. Supports cancellation via AbortSignal.
  * Immediately frees canvas memory after every page to prevent tab crashes on large books.
  */
 export async function extractPdfWithOcr(
   file: File,
-  ocrLanguages: string[] = ["ara", "eng"],
-  onProgress?: (progress: ExtractionProgress) => void
+  optionsOrLanguages: OcrOptions | string[] = ["ara"],
+  legacyOnProgress?: (progress: ExtractionProgress) => void
 ): Promise<ExtractedPdfData> {
   if (typeof window === "undefined") {
     throw new Error("OCR extraction must run in the browser.");
+  }
+
+  const ocrLanguages = Array.isArray(optionsOrLanguages)
+    ? optionsOrLanguages
+    : optionsOrLanguages.languages ?? ["ara"];
+  const signal = Array.isArray(optionsOrLanguages)
+    ? undefined
+    : optionsOrLanguages.signal;
+  const onProgress = Array.isArray(optionsOrLanguages)
+    ? legacyOnProgress
+    : optionsOrLanguages.onProgress;
+
+  if (signal?.aborted) {
+    throw createAbortError();
   }
 
   onProgress?.({
@@ -2709,6 +2893,10 @@ export async function extractPdfWithOcr(
   ]);
   pdfjs.GlobalWorkerOptions.workerSrc = "/pdf.worker.min.mjs";
 
+  if (signal?.aborted) {
+    throw createAbortError();
+  }
+
   const arrayBuffer = await file.arrayBuffer();
   const loadingTask = pdfjs.getDocument({
     data: new Uint8Array(arrayBuffer),
@@ -2722,33 +2910,49 @@ export async function extractPdfWithOcr(
   let activePage = 0;
   const totalPages = pdf.numPages;
 
-  const worker = await tesseract.createWorker(
-    ocrLanguages,
-    tesseract.OEM.LSTM_ONLY,
-    {
-      logger: (msg) => {
-        if (msg.status === "recognizing text" && activePage > 0) {
-          const base = ((activePage - 1) / Math.max(1, totalPages)) * 88 + 8;
-          const slice = (1 / Math.max(1, totalPages)) * 88;
-          onProgress?.({
-            phase: "ocr",
-            currentPage: activePage,
-            totalPages,
-            percent: Math.min(97, Math.round(base + slice * (msg.progress || 0))),
-          });
-        }
-      },
-    }
-  );
+  let worker: Awaited<ReturnType<typeof tesseract.createWorker>> | null = null;
 
   try {
+    if (signal?.aborted) {
+      throw createAbortError();
+    }
+
+    worker = await tesseract.createWorker(
+      ocrLanguages,
+      tesseract.OEM.LSTM_ONLY,
+      {
+        logger: (msg) => {
+          if (msg.status === "recognizing text" && activePage > 0) {
+            const base = ((activePage - 1) / Math.max(1, totalPages)) * 88 + 8;
+            const slice = (1 / Math.max(1, totalPages)) * 88;
+            onProgress?.({
+              phase: "ocr",
+              currentPage: activePage,
+              totalPages,
+              percent: Math.min(97, Math.round(base + slice * (msg.progress || 0))),
+            });
+          }
+        },
+      }
+    );
+
+    if (signal?.aborted) {
+      throw createAbortError();
+    }
+
     await worker.setParameters({ user_defined_dpi: "250" });
 
     const pages: ExtractedPage[] = [];
     let extractedCover: CoverImage | null = null;
     const OCR_SCALE = 2.5; // ~250-300 DPI for sharp Arabic & Latin OCR accuracy.
+    const isArabicOnlyHint =
+      ocrLanguages.includes("ara") && !ocrLanguages.includes("eng");
 
     for (let pageNumber = 1; pageNumber <= totalPages; pageNumber += 1) {
+      if (signal?.aborted) {
+        throw createAbortError();
+      }
+
       activePage = pageNumber;
       const page = await pdf.getPage(pageNumber);
       const baseViewport = page.getViewport({ scale: 1 });
@@ -2766,7 +2970,7 @@ export async function extractPdfWithOcr(
       canvas.width = Math.max(1, Math.floor(ocrViewport.width));
       canvas.height = Math.max(1, Math.floor(ocrViewport.height));
 
-      let recognizedText = "";
+      const items: RawTextItem[] = [];
       try {
         const ctx = canvas.getContext("2d", { willReadFrequently: true });
         if (ctx) {
@@ -2782,43 +2986,100 @@ export async function extractPdfWithOcr(
 
         preprocessCanvasForOcr(canvas);
 
-        const result = await worker.recognize(canvas, {}, { text: true });
-        recognizedText = result.data.text || "";
+        if (signal?.aborted) {
+          throw createAbortError();
+        }
+
+        const result = await worker.recognize(
+          canvas,
+          {},
+          { text: true, blocks: true }
+        );
+
+        const blocks = result.data.blocks ?? [];
+        for (const block of blocks) {
+          for (const paragraph of block.paragraphs ?? []) {
+            for (const line of paragraph.lines ?? []) {
+              const lineText = (line.text || "")
+                .replace(/\r?\n/g, " ")
+                .trim();
+              if (!lineText) continue;
+
+              const bbox = line.bbox;
+              const rawHeightPx =
+                line.rowAttributes?.rowHeight || bbox.y1 - bbox.y0;
+              const pdfX = Math.max(0, bbox.x0 / OCR_SCALE);
+              const pdfWidth = Math.max(12, (bbox.x1 - bbox.x0) / OCR_SCALE);
+              const pdfY = baseViewport.height - bbox.y1 / OCR_SCALE;
+              const pdfHeight = Math.max(8, (bbox.y1 - bbox.y0) / OCR_SCALE);
+              const fontSize = Math.max(
+                8,
+                Math.min(48, (rawHeightPx / OCR_SCALE) * 0.85)
+              );
+
+              const rtlCount = countMatches(lineText, RTL_CHAR_RE);
+              const ltrCount = countMatches(lineText, LTR_LETTER_RE);
+              const isLineRtl =
+                isArabicOnlyHint ||
+                (rtlCount > 0 && rtlCount >= ltrCount * 0.6);
+
+              items.push({
+                str: lineText,
+                x: pdfX,
+                y: pdfY,
+                width: pdfWidth,
+                height: pdfHeight,
+                fontSize,
+                fontName: "ocr",
+                isBold: false,
+                isItalic: false,
+                isCode: false,
+                hasEOL: true,
+                dir: isLineRtl ? "rtl" : "ltr",
+              });
+            }
+          }
+        }
+
+        // Fallback if blocks output is empty for any reason.
+        if (items.length === 0 && result.data.text) {
+          const rawLines = result.data.text
+            .split(/\r?\n/)
+            .map((l) => l.trim())
+            .filter((l) => l.length > 0);
+          const lineStep =
+            rawLines.length > 0
+              ? Math.max(14, (baseViewport.height * 0.84) / rawLines.length)
+              : 16;
+
+          rawLines.forEach((lineText, idx) => {
+            const rtlCount = countMatches(lineText, RTL_CHAR_RE);
+            const ltrCount = countMatches(lineText, LTR_LETTER_RE);
+            const isLineRtl =
+              isArabicOnlyHint ||
+              (rtlCount > 0 && rtlCount >= ltrCount * 0.6);
+            items.push({
+              str: lineText,
+              x: 72,
+              y: baseViewport.height * 0.9 - idx * lineStep,
+              width: Math.max(60, baseViewport.width - 144),
+              height: 12,
+              fontSize: 12,
+              fontName: "ocr",
+              isBold: false,
+              isItalic: false,
+              isCode: false,
+              hasEOL: true,
+              dir: isLineRtl ? "rtl" : "ltr",
+            });
+          });
+        }
       } finally {
         // Release GPU/RAM canvas buffer immediately after each page.
         canvas.width = 0;
         canvas.height = 0;
         page.cleanup();
       }
-
-      const rawLines = recognizedText
-        .split(/\r?\n/)
-        .map((l) => l.trim())
-        .filter((l) => l.length > 0);
-      const lineStep =
-        rawLines.length > 0
-          ? Math.max(14, (baseViewport.height * 0.84) / rawLines.length)
-          : 16;
-
-      const items: RawTextItem[] = rawLines.map((lineText, idx) => {
-        const rtlCount = countMatches(lineText, RTL_CHAR_RE);
-        const ltrCount = countMatches(lineText, LTR_LETTER_RE);
-        const isLineRtl = rtlCount > 0 && rtlCount >= ltrCount * 0.6;
-        return {
-          str: lineText,
-          x: 72,
-          y: baseViewport.height * 0.9 - idx * lineStep,
-          width: Math.max(60, baseViewport.width - 144),
-          height: 12,
-          fontSize: 12,
-          fontName: "ocr",
-          isBold: false,
-          isItalic: false,
-          isCode: false,
-          hasEOL: true,
-          dir: isLineRtl ? "rtl" : "ltr",
-        };
-      });
 
       pages.push({
         pageNumber,
@@ -2839,8 +3100,16 @@ export async function extractPdfWithOcr(
     }
 
     const textQuality = analyzeTextQuality(pages);
-    const { language: suggestedLanguage, direction } =
-      detectLanguageAndDirection(pages);
+    const detected = detectLanguageAndDirection(pages);
+    const suggestedLanguage =
+      isArabicOnlyHint &&
+      pages.some((p) =>
+        p.items.some((it) => countMatches(it.str, ARABIC_LETTER_RE) > 0)
+      )
+        ? "ar"
+        : detected.language;
+    const direction: TextDirection =
+      suggestedLanguage === "ar" ? "rtl" : detected.direction;
 
     onProgress?.({
       phase: "done",
@@ -2862,7 +3131,9 @@ export async function extractPdfWithOcr(
       extractedCover,
     };
   } finally {
-    await worker.terminate();
+    if (worker) {
+      await worker.terminate();
+    }
     await loadingTask.destroy();
   }
 }

@@ -9,6 +9,7 @@ import {
   ImagePlus,
   Loader2,
   RotateCcw,
+  ScanText,
   X,
 } from "lucide-react";
 import {
@@ -48,15 +49,35 @@ const DEFAULT_OPTIONS: ConversionOptions = {
   includeCover: true,
 };
 
+export type OcrLanguagePreset = "auto" | "ara" | "ara+eng" | "eng";
+
+function resolveOcrLanguages(
+  preset: OcrLanguagePreset,
+  direction: "ltr" | "rtl",
+  language: string
+): string[] {
+  if (preset === "ara") return ["ara"];
+  if (preset === "ara+eng") return ["ara", "eng"];
+  if (preset === "eng") return ["eng"];
+  return direction === "rtl" || language.toLowerCase().startsWith("ar")
+    ? ["ara"]
+    : ["eng"];
+}
+
 export function PdfToEpubApp() {
   const coverInputRef = useRef<HTMLInputElement>(null);
   const processingRef = useRef(false);
+  const ocrAbortRef = useRef<AbortController | null>(null);
 
   const queueRef = useRef<BookJob[]>([]);
   const jobCountRef = useRef(0);
 
   const [locale, setLocale] = useState<UiLocale>("en");
   const strings = useMemo(() => getUiStrings(locale), [locale]);
+  const stringsRef = useRef(strings);
+  useEffect(() => {
+    stringsRef.current = strings;
+  }, [strings]);
 
   const [jobs, setJobs] = useState<BookJob[]>([]);
 
@@ -68,6 +89,18 @@ export function PdfToEpubApp() {
   const [isValidating, setIsValidating] = useState(false);
 
   const [options, setOptions] = useState<ConversionOptions>(DEFAULT_OPTIONS);
+  const [autoOcr, setAutoOcr] = useState(true);
+  const autoOcrRef = useRef(true);
+  useEffect(() => {
+    autoOcrRef.current = autoOcr;
+  }, [autoOcr]);
+
+  const [ocrLangPreset, setOcrLangPreset] = useState<OcrLanguagePreset>("auto");
+  const ocrLangPresetRef = useRef<OcrLanguagePreset>("auto");
+  useEffect(() => {
+    ocrLangPresetRef.current = ocrLangPreset;
+  }, [ocrLangPreset]);
+
   const [customCovers, setCustomCovers] = useState<Record<string, CoverImage>>(
     {}
   );
@@ -131,26 +164,133 @@ export function PdfToEpubApp() {
             );
           });
 
-          setJobs((prev) =>
-            prev.map((j) =>
-              j.id === jobId
-                ? {
-                    ...j,
-                    status: "ready",
-                    extractedData: data,
-                    title: data.suggestedTitle,
-                    author: data.suggestedAuthor,
-                    language: data.suggestedLanguage,
-                    progress: {
-                      phase: "done",
-                      currentPage: data.pageCount,
-                      totalPages: data.pageCount,
-                      percent: 100,
-                    },
-                  }
-                : j
-            )
-          );
+          if (autoOcrRef.current && data.textQuality.status !== "ok") {
+            const langs = resolveOcrLanguages(
+              ocrLangPresetRef.current,
+              data.direction,
+              data.suggestedLanguage
+            );
+            const controller = new AbortController();
+            ocrAbortRef.current = controller;
+            setOcrJobId(jobId);
+
+            setJobs((prev) =>
+              prev.map((j) =>
+                j.id === jobId
+                  ? {
+                      ...j,
+                      status: "processing",
+                      extractedData: data,
+                      title: data.suggestedTitle,
+                      author: data.suggestedAuthor,
+                      language: data.suggestedLanguage,
+                      ocrNotice: stringsRef.current.autoOcrNotice,
+                      progress: {
+                        phase: "ocr",
+                        currentPage: 1,
+                        totalPages: data.pageCount,
+                        percent: 4,
+                      },
+                    }
+                  : j
+              )
+            );
+
+            try {
+              const ocrData = await extractPdfWithOcr(nextJob.file, {
+                languages: langs,
+                signal: controller.signal,
+                onProgress: (progress) => {
+                  setJobs((prev) =>
+                    prev.map((j) => (j.id === jobId ? { ...j, progress } : j))
+                  );
+                },
+              });
+
+              setJobs((prev) =>
+                prev.map((j) =>
+                  j.id === jobId
+                    ? {
+                        ...j,
+                        status: "ready",
+                        extractedData: {
+                          ...ocrData,
+                          extractedCover:
+                            ocrData.extractedCover ?? data.extractedCover,
+                        },
+                        title: data.suggestedTitle || ocrData.suggestedTitle,
+                        author: data.suggestedAuthor,
+                        language: ocrData.suggestedLanguage,
+                        usedOcr: ocrData.textQuality.status === "ok",
+                        ocrNotice: null,
+                        progress: {
+                          phase: "done",
+                          currentPage: ocrData.pageCount,
+                          totalPages: ocrData.pageCount,
+                          percent: 100,
+                        },
+                      }
+                    : j
+                )
+              );
+            } catch (ocrErr) {
+              const isAbort =
+                ocrErr instanceof Error && ocrErr.name === "AbortError";
+              setExportError(
+                isAbort
+                  ? stringsRef.current.ocrCancelledNotice
+                  : ocrErr instanceof Error
+                  ? ocrErr.message
+                  : "OCR processing failed."
+              );
+              setJobs((prev) =>
+                prev.map((j) =>
+                  j.id === jobId
+                    ? {
+                        ...j,
+                        status: "ready",
+                        extractedData: data,
+                        ocrNotice: null,
+                        progress: {
+                          phase: "done",
+                          currentPage: data.pageCount,
+                          totalPages: data.pageCount,
+                          percent: 100,
+                        },
+                      }
+                    : j
+                )
+              );
+            } finally {
+              if (ocrAbortRef.current === controller) {
+                ocrAbortRef.current = null;
+              }
+              setOcrJobId(null);
+            }
+          } else {
+            setJobs((prev) =>
+              prev.map((j) =>
+                j.id === jobId
+                  ? {
+                      ...j,
+                      status: "ready",
+                      extractedData: data,
+                      title: data.suggestedTitle,
+                      author: data.suggestedAuthor,
+                      language: data.suggestedLanguage,
+                      usedOcr: false,
+                      ocrNotice: null,
+                      progress: {
+                        phase: "done",
+                        currentPage: data.pageCount,
+                        totalPages: data.pageCount,
+                        percent: 100,
+                      },
+                    }
+                  : j
+              )
+            );
+          }
         } catch (err) {
           const message =
             err instanceof Error
@@ -343,10 +483,16 @@ export function PdfToEpubApp() {
     window.setTimeout(() => URL.revokeObjectURL(url), 5000);
   };
 
+  const handleCancelOcr = () => {
+    ocrAbortRef.current?.abort();
+  };
+
   const handleRunOcr = async (jobId: string) => {
     const job = jobs.find((j) => j.id === jobId);
     if (!job || ocrJobId !== null) return;
 
+    const controller = new AbortController();
+    ocrAbortRef.current = controller;
     setExportError(null);
     setOcrJobId(jobId);
     setJobs((prev) =>
@@ -355,6 +501,7 @@ export function PdfToEpubApp() {
           ? {
               ...j,
               status: "processing",
+              ocrNotice: null,
               progress: {
                 phase: "ocr",
                 currentPage: 1,
@@ -367,11 +514,19 @@ export function PdfToEpubApp() {
     );
 
     try {
-      const langs = job.language === "ar" ? ["ara", "eng"] : ["eng", "ara"];
-      const ocrData = await extractPdfWithOcr(job.file, langs, (progress) => {
-        setJobs((prev) =>
-          prev.map((j) => (j.id === jobId ? { ...j, progress } : j))
-        );
+      const langs = resolveOcrLanguages(
+        ocrLangPresetRef.current,
+        job.extractedData?.direction ?? (job.language === "ar" ? "rtl" : "ltr"),
+        job.language
+      );
+      const ocrData = await extractPdfWithOcr(job.file, {
+        languages: langs,
+        signal: controller.signal,
+        onProgress: (progress) => {
+          setJobs((prev) =>
+            prev.map((j) => (j.id === jobId ? { ...j, progress } : j))
+          );
+        },
       });
       setJobs((prev) =>
         prev.map((j) =>
@@ -379,8 +534,16 @@ export function PdfToEpubApp() {
             ? {
                 ...j,
                 status: "ready",
-                extractedData: ocrData,
+                extractedData: {
+                  ...ocrData,
+                  extractedCover:
+                    ocrData.extractedCover ??
+                    j.extractedData?.extractedCover ??
+                    null,
+                },
                 language: ocrData.suggestedLanguage,
+                usedOcr: ocrData.textQuality.status === "ok",
+                ocrNotice: null,
                 progress: {
                   phase: "done",
                   currentPage: ocrData.pageCount,
@@ -392,13 +555,23 @@ export function PdfToEpubApp() {
         )
       );
     } catch (err) {
+      const isAbort = err instanceof Error && err.name === "AbortError";
       setExportError(
-        err instanceof Error ? err.message : "OCR processing failed."
+        isAbort
+          ? stringsRef.current.ocrCancelledNotice
+          : err instanceof Error
+          ? err.message
+          : "OCR processing failed."
       );
       setJobs((prev) =>
-        prev.map((j) => (j.id === jobId ? { ...j, status: "ready" } : j))
+        prev.map((j) =>
+          j.id === jobId ? { ...j, status: "ready", ocrNotice: null } : j
+        )
       );
     } finally {
+      if (ocrAbortRef.current === controller) {
+        ocrAbortRef.current = null;
+      }
       setOcrJobId(null);
     }
   };
@@ -581,6 +754,7 @@ export function PdfToEpubApp() {
               onRemoveJob={handleRemoveJob}
               onAddFiles={handleFilesSelect}
               onClearAll={handleClearAll}
+              onCancelOcr={handleCancelOcr}
               strings={strings}
             />
 
@@ -815,6 +989,79 @@ export function PdfToEpubApp() {
                           checked={options.includeCover}
                           onChange={(val) => updateOption("includeCover", val)}
                         />
+
+                        <ToggleSwitch
+                          id="toggle-auto-ocr"
+                          label={strings.autoOcrToggleTitle}
+                          description={strings.autoOcrToggleDesc}
+                          checked={autoOcr}
+                          onChange={setAutoOcr}
+                          badge={
+                            selectedJob.usedOcr
+                              ? strings.ocrRecoveredBadge
+                              : undefined
+                          }
+                        />
+                      </div>
+
+                      {/* OCR language picker + manual re-run trigger */}
+                      <div className="mt-3.5 space-y-2 border-t border-[#E5DDD0] pt-3.5 dark:border-[#332E29]">
+                        <div className="flex items-center justify-between gap-2">
+                          <label
+                            htmlFor="ocr-language-select"
+                            className="text-xs font-medium text-[#44403C] dark:text-[#D6CEC2]"
+                          >
+                            {strings.ocrModeLabel}
+                          </label>
+                          <select
+                            id="ocr-language-select"
+                            value={ocrLangPreset}
+                            onChange={(e) =>
+                              setOcrLangPreset(
+                                e.target.value as OcrLanguagePreset
+                              )
+                            }
+                            className="rounded-lg border border-[#DCD3C4] bg-[#FAF7F2] px-2.5 py-1 text-xs text-[#1C1917] transition-colors focus:border-[#9A3412] focus:bg-white focus:outline-none dark:border-[#3A332C] dark:bg-[#141210] dark:text-[#F5F0E8] dark:focus:border-[#EA580C]"
+                          >
+                            <option value="auto">{strings.ocrLangAuto}</option>
+                            <option value="ara">{strings.ocrLangAra}</option>
+                            <option value="ara+eng">
+                              {strings.ocrLangAraEng}
+                            </option>
+                            <option value="eng">{strings.ocrLangEng}</option>
+                          </select>
+                        </div>
+
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => void handleRunOcr(selectedJob.id)}
+                            disabled={ocrJobId !== null}
+                            className="inline-flex flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-[#E5DDD0] bg-[#FAF7F2] px-3 py-2 text-xs font-medium text-[#44403C] transition-colors hover:border-[#CFC3AF] hover:text-[#1C1917] disabled:cursor-not-allowed disabled:opacity-55 dark:border-[#332E29] dark:bg-[#282420] dark:text-[#D6CEC2] dark:hover:border-[#4A433B]"
+                          >
+                            {ocrJobId === selectedJob.id ? (
+                              <>
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                {strings.runningOcrButton}
+                              </>
+                            ) : (
+                              <>
+                                <ScanText className="h-3.5 w-3.5" />
+                                {strings.reRunOcrButton}
+                              </>
+                            )}
+                          </button>
+
+                          {ocrJobId === selectedJob.id && (
+                            <button
+                              type="button"
+                              onClick={handleCancelOcr}
+                              className="cursor-pointer rounded-lg border border-[#E5DDD0] bg-white px-3 py-2 text-xs font-medium text-[#57534E] transition-colors hover:border-[#CFC3AF] hover:text-[#1C1917] dark:border-[#332E29] dark:bg-[#1E1B18] dark:text-[#A8A29E]"
+                            >
+                              {strings.cancelOcrButton}
+                            </button>
+                          )}
+                        </div>
                       </div>
                     </section>
 
@@ -957,7 +1204,10 @@ export function PdfToEpubApp() {
                       textQuality={selectedJob.extractedData.textQuality}
                       strings={strings}
                       onRunOcr={() => void handleRunOcr(selectedJob.id)}
+                      onCancelOcr={handleCancelOcr}
                       isOcrRunning={ocrJobId === selectedJob.id}
+                      usedOcr={Boolean(selectedJob.usedOcr)}
+                      ocrNotice={selectedJob.ocrNotice ?? null}
                     />
                   </div>
                 </div>

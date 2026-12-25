@@ -79,6 +79,19 @@ export interface UiStrings {
   unreadableBannerTitle: string;
   scannedReason: string;
   corruptedReason: string;
+  arabicLigatureReason: string;
+  autoOcrNotice: string;
+  autoOcrToggleTitle: string;
+  autoOcrToggleDesc: string;
+  ocrModeLabel: string;
+  ocrLangAuto: string;
+  ocrLangAra: string;
+  ocrLangAraEng: string;
+  ocrLangEng: string;
+  reRunOcrButton: string;
+  cancelOcrButton: string;
+  ocrRecoveredBadge: string;
+  ocrCancelledNotice: string;
   antiHallucinationNote: string;
   runOcrButton: string;
   runningOcrButton: string;
@@ -179,6 +192,22 @@ const EN_STRINGS: UiStrings = {
     "This PDF appears to be scanned images without an embedded Unicode text layer. Folio never guesses or invents text — please run OCR first.",
   corruptedReason:
     "This PDF uses non-Unicode or corrupted font encoding (missing ToUnicode CMap). Converting it directly would produce garbled symbols instead of real words.",
+  arabicLigatureReason:
+    "This PDF has broken Arabic font encoding (Arabic ligatures mapped to random ASCII letters and numbers like 'ت58', 'CA', 'وأخSقيات'). Folio blocked raw extraction and recovers clean readable Arabic using High-DPI local OCR.",
+  autoOcrNotice:
+    "Broken font encoding or scanned pages detected — automatically recovering clean text with High-DPI local OCR (2.5×)…",
+  autoOcrToggleTitle: "Auto-recover broken/scanned PDFs with OCR",
+  autoOcrToggleDesc:
+    "Automatically run High-DPI local OCR (2.5×) when a PDF is scanned or has broken Arabic/Unicode font encoding.",
+  ocrModeLabel: "OCR language",
+  ocrLangAuto: "Auto (recommended)",
+  ocrLangAra: "Arabic only — cleanest for Arabic books",
+  ocrLangAraEng: "Arabic + English (bilingual)",
+  ocrLangEng: "English only",
+  reRunOcrButton: "Re-run with High-DPI OCR (2.5×)",
+  cancelOcrButton: "Cancel OCR",
+  ocrRecoveredBadge: "Recovered via 2.5× OCR",
+  ocrCancelledNotice: "OCR was cancelled before completing.",
   antiHallucinationNote:
     "Tip: Re-export the source document as a standard Unicode PDF or run High-DPI OCR locally below (2.5× grayscale + adaptive binarization).",
   runOcrButton: "Run High-DPI OCR (2.5× Arabic + English)",
@@ -280,6 +309,22 @@ const AR_STRINGS: UiStrings = {
     "يبدو أن ملف PDF هذا عبارة عن صور ممسوحة ضوئياً بدون طبقة نص Unicode. التطبيق لا يخترع نصوصاً أبداً — يرجى عمل OCR أولاً.",
   corruptedReason:
     "يستخدم هذا الملف ترميز خطوط غير قياسي أو تالف (خريطة ToUnicode مفقودة). تحويله مباشرة سينتج رموزاً مشوّهة بدلاً من كلمات حقيقية.",
+  arabicLigatureReason:
+    "يحتوي هذا الملف على ترميز عربي تالف (تُحوَّل المقاطع العربية إلى أحرف وأرقام إنجليزية عشوائية مثل «ت58» و«CA» و«وأخSقيات»). أوقف فوليو الاستخراج المباشر ويعمل على استعادة نص عربي نظيف باستخدام OCR المحلي عالي الدقة.",
+  autoOcrNotice:
+    "تم اكتشاف ترميز تالف أو صفحات ممسوحة ضوئياً — جارٍ استعادة النص النظيف تلقائياً عبر OCR المحلي عالي الدقة (2.5×)…",
+  autoOcrToggleTitle: "استعادة الملفات التالفة أو الممسوحة تلقائياً بـ OCR",
+  autoOcrToggleDesc:
+    "تشغيل OCR المحلي عالي الدقة (2.5×) تلقائياً عند اكتشاف ملف ممسوح ضوئياً أو ترميز عربي تالف.",
+  ocrModeLabel: "لغة OCR",
+  ocrLangAuto: "تلقائي (موصى به)",
+  ocrLangAra: "العربية فقط — الأنظف للكتب العربية",
+  ocrLangAraEng: "العربية + الإنجليزية (ثنائي اللغة)",
+  ocrLangEng: "الإنجليزية فقط",
+  reRunOcrButton: "إعادة التشغيل بـ OCR عالي الدقة (2.5×)",
+  cancelOcrButton: "إلغاء OCR",
+  ocrRecoveredBadge: "تمت الاستعادة عبر OCR 2.5×",
+  ocrCancelledNotice: "تم إلغاء عملية OCR قبل اكتمالها.",
   antiHallucinationNote:
     "نصيحة: أعد تصدير المستند بترميز Unicode قياسي أو شغّل التعرف الضوئي عالي الدقة (2.5×) محلياً أدناه.",
   runOcrButton: "تشغيل OCR عالي الدقة (2.5× عربي + إنجليزي)",

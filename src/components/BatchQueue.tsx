@@ -30,6 +30,8 @@ export interface BookJob {
   author: string;
   language: string;
   error: string | null;
+  usedOcr?: boolean;
+  ocrNotice?: string | null;
 }
 
 interface BatchQueueProps {
@@ -40,6 +42,7 @@ interface BatchQueueProps {
   onRemoveJob: (id: string) => void;
   onAddFiles: (files: File[]) => void;
   onClearAll: () => void;
+  onCancelOcr?: () => void;
   strings: UiStrings;
 }
 
@@ -51,6 +54,7 @@ export function BatchQueue({
   onRemoveJob,
   onAddFiles,
   onClearAll,
+  onCancelOcr,
   strings,
 }: BatchQueueProps) {
   const addInputRef = useRef<HTMLInputElement>(null);
@@ -128,7 +132,9 @@ export function BatchQueue({
                       <span aria-hidden="true">·</span>
                       <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-300">
                         <CheckCircle2 className="h-3.5 w-3.5" />
-                        {strings.readyLabel}
+                        {singleJob.usedOcr
+                          ? strings.ocrRecoveredBadge
+                          : strings.readyLabel}
                       </span>
                     </>
                   )}
@@ -197,7 +203,12 @@ export function BatchQueue({
       {/* Single-file progress bar */}
       {singleJob && singleJob.status === "processing" && (
         <div className="mt-4">
-          <div className="mb-1.5 flex items-center justify-between text-xs text-[#57534E] dark:text-[#A8A29E]">
+          {singleJob.ocrNotice && singleJob.progress?.phase === "ocr" && (
+            <p className="mb-2 rounded-lg border border-amber-700/20 bg-amber-50 px-3 py-2 text-xs text-amber-950 dark:border-amber-400/25 dark:bg-amber-950/35 dark:text-amber-100">
+              {singleJob.ocrNotice}
+            </p>
+          )}
+          <div className="mb-1.5 flex items-center justify-between gap-3 text-xs text-[#57534E] dark:text-[#A8A29E]">
             <span>
               {!singleJob.progress || singleJob.progress.phase === "loading"
                 ? strings.statusLoading
@@ -213,9 +224,20 @@ export function BatchQueue({
                     singleJob.progress.totalPages
                   )}
             </span>
-            <span className="font-medium tabular-nums text-[#1C1917] dark:text-[#F5F0E8]">
-              {singleJob.progress?.percent ?? 4}%
-            </span>
+            <div className="flex items-center gap-2.5">
+              {singleJob.progress?.phase === "ocr" && onCancelOcr && (
+                <button
+                  type="button"
+                  onClick={onCancelOcr}
+                  className="cursor-pointer rounded-md border border-[#E5DDD0] bg-[#FAF7F2] px-2 py-0.5 text-[11px] font-medium text-[#57534E] transition-colors hover:border-[#CFC3AF] hover:text-[#1C1917] dark:border-[#3A332C] dark:bg-[#282420] dark:text-[#D6CEC2]"
+                >
+                  {strings.cancelOcrButton}
+                </button>
+              )}
+              <span className="font-medium tabular-nums text-[#1C1917] dark:text-[#F5F0E8]">
+                {singleJob.progress?.percent ?? 4}%
+              </span>
+            </div>
           </div>
           <div className="h-2 w-full overflow-hidden rounded-full bg-[#EFE8DC] dark:bg-[#2E2924]">
             <div
@@ -318,13 +340,23 @@ export function BatchQueue({
                   </div>
 
                   {job.status === "processing" && (
-                    <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-[#E5DDD0] dark:bg-[#2E2924]">
-                      <div
-                        className="h-full rounded-full bg-[#9A3412] transition-all duration-200 dark:bg-[#EA580C]"
-                        style={{
-                          width: `${Math.max(4, job.progress?.percent ?? 4)}%`,
-                        }}
-                      />
+                    <div className="mt-1.5 space-y-1">
+                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#E5DDD0] dark:bg-[#2E2924]">
+                        <div
+                          className="h-full rounded-full bg-[#9A3412] transition-all duration-200 dark:bg-[#EA580C]"
+                          style={{
+                            width: `${Math.max(4, job.progress?.percent ?? 4)}%`,
+                          }}
+                        />
+                      </div>
+                      {job.progress?.phase === "ocr" && (
+                        <p className="text-[10px] text-[#9A3412] dark:text-[#FDBA74]">
+                          {strings.statusOcr(
+                            job.progress.currentPage,
+                            job.progress.totalPages
+                          )}
+                        </p>
+                      )}
                     </div>
                   )}
                 </button>
