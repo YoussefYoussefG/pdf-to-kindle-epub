@@ -40,6 +40,7 @@ import { ChapterPreview } from "./ChapterPreview";
 import { DonationCard } from "./DonationCard";
 import { Header } from "./Header";
 import { PdfDropzone } from "./PdfDropzone";
+import { SupportNotice } from "./SupportNotice";
 import { ToggleSwitch } from "./ToggleSwitch";
 
 const DEFAULT_OPTIONS: ConversionOptions = {
@@ -73,6 +74,7 @@ export function PdfToEpubApp() {
   const jobCountRef = useRef(0);
 
   const [locale, setLocale] = useState<UiLocale>("en");
+  const [userPickedLocale, setUserPickedLocale] = useState(false);
   const strings = useMemo(() => getUiStrings(locale), [locale]);
   const stringsRef = useRef(strings);
   useEffect(() => {
@@ -123,6 +125,7 @@ export function PdfToEpubApp() {
   const toggleLocale = () => {
     const next: UiLocale = locale === "en" ? "ar" : "en";
     setLocale(next);
+    setUserPickedLocale(true);
     try {
       localStorage.setItem("folio-locale", next);
     } catch {
@@ -1236,7 +1239,8 @@ export function PdfToEpubApp() {
       </main>
 
       <footer className="border-t border-[#E5DDD0]/80 py-5 text-center text-xs text-[#8A8178] dark:border-[#2E2924] dark:text-[#78716C]">
-        {strings.footerText}
+        <SupportNotice uiLocale={locale} userPickedLocale={userPickedLocale} />
+        <p>{strings.footerText}</p>
       </footer>
     </div>
   );
