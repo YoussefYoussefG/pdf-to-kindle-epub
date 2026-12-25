@@ -10,6 +10,7 @@ import {
   Loader2,
   ScanText,
 } from "lucide-react";
+import { AUTO_OCR_MAX_PAGES } from "@/lib/config";
 import {
   isRtlLanguage,
   mergeAdjacentSpans,
@@ -26,7 +27,8 @@ interface ChapterPreviewProps {
   bookLanguage: string;
   textQuality: TextQualityReport;
   strings: UiStrings;
-  onRunOcr?: () => void;
+  pageCount?: number;
+  onRunOcr?: (range?: { startPage?: number; endPage?: number }) => void;
   onCancelOcr?: () => void;
   isOcrRunning?: boolean;
   usedOcr?: boolean;
@@ -66,6 +68,7 @@ export function ChapterPreview({
   bookLanguage,
   textQuality,
   strings,
+  pageCount = 0,
   onRunOcr,
   onCancelOcr,
   isOcrRunning = false,
@@ -146,29 +149,71 @@ export function ChapterPreview({
                 </p>
               )}
               <p className="text-[11px] opacity-85">
-                {strings.antiHallucinationNote}
+                {textQuality.status === "scanned" &&
+                pageCount > AUTO_OCR_MAX_PAGES
+                  ? strings.largeScannedNote(pageCount)
+                  : strings.antiHallucinationNote}
               </p>
               <div className="mt-1 flex flex-wrap items-center gap-2">
-                {onRunOcr && (
-                  <button
-                    type="button"
-                    onClick={onRunOcr}
-                    disabled={isOcrRunning}
-                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-[#9A3412] px-3 py-1.5 text-[11px] font-semibold text-white transition-colors hover:bg-[#7C2D12] disabled:cursor-not-allowed disabled:opacity-60 dark:bg-[#C2410C] dark:hover:bg-[#9A3412]"
-                  >
-                    {isOcrRunning ? (
-                      <>
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                        {strings.runningOcrButton}
-                      </>
-                    ) : (
-                      <>
+                {onRunOcr &&
+                  textQuality.status === "scanned" &&
+                  pageCount > AUTO_OCR_MAX_PAGES && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => onRunOcr({ startPage: 1, endPage: 20 })}
+                        disabled={isOcrRunning}
+                        className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-[#9A3412] px-3 py-1.5 text-[11px] font-semibold text-white transition-colors hover:bg-[#7C2D12] disabled:cursor-not-allowed disabled:opacity-60 dark:bg-[#C2410C] dark:hover:bg-[#9A3412]"
+                      >
+                        {isOcrRunning ? (
+                          <>
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            {strings.runningOcrButton}
+                          </>
+                        ) : (
+                          <>
+                            <ScanText className="h-3.5 w-3.5" />
+                            {strings.runOcrQuickTestButton(20)}
+                          </>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onRunOcr({ startPage: 1, endPage: pageCount })
+                        }
+                        disabled={isOcrRunning}
+                        className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-amber-800/30 bg-white/85 px-3 py-1.5 text-[11px] font-semibold text-amber-950 transition-colors hover:bg-white disabled:cursor-not-allowed disabled:opacity-60 dark:border-amber-300/30 dark:bg-[#231F1B] dark:text-amber-100"
+                      >
                         <ScanText className="h-3.5 w-3.5" />
-                        {strings.runOcrButton}
-                      </>
-                    )}
-                  </button>
-                )}
+                        {strings.runOcrAllPagesButton(pageCount)}
+                      </button>
+                    </>
+                  )}
+                {onRunOcr &&
+                  !(
+                    textQuality.status === "scanned" &&
+                    pageCount > AUTO_OCR_MAX_PAGES
+                  ) && (
+                    <button
+                      type="button"
+                      onClick={() => onRunOcr()}
+                      disabled={isOcrRunning}
+                      className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-[#9A3412] px-3 py-1.5 text-[11px] font-semibold text-white transition-colors hover:bg-[#7C2D12] disabled:cursor-not-allowed disabled:opacity-60 dark:bg-[#C2410C] dark:hover:bg-[#9A3412]"
+                    >
+                      {isOcrRunning ? (
+                        <>
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          {strings.runningOcrButton}
+                        </>
+                      ) : (
+                        <>
+                          <ScanText className="h-3.5 w-3.5" />
+                          {strings.runOcrButton}
+                        </>
+                      )}
+                    </button>
+                  )}
                 {isOcrRunning && onCancelOcr && (
                   <button
                     type="button"

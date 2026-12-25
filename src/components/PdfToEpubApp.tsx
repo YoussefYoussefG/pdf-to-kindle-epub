@@ -13,6 +13,7 @@ import {
   X,
 } from "lucide-react";
 import {
+  AUTO_OCR_MAX_PAGES,
   LANGUAGE_OPTIONS,
   MAX_BATCH_PDFS,
   SEND_TO_KINDLE_URL,
@@ -103,6 +104,10 @@ export function PdfToEpubApp() {
     ocrLangPresetRef.current = ocrLangPreset;
   }, [ocrLangPreset]);
 
+  const [ocrRanges, setOcrRanges] = useState<
+    Record<string, { start: number; end: number }>
+  >({});
+
   const [customCovers, setCustomCovers] = useState<Record<string, CoverImage>>(
     {}
   );
@@ -167,7 +172,11 @@ export function PdfToEpubApp() {
             );
           });
 
-          if (autoOcrRef.current && data.textQuality.status !== "ok") {
+          if (
+            autoOcrRef.current &&
+            data.textQuality.status !== "ok" &&
+            data.pageCount <= AUTO_OCR_MAX_PAGES
+          ) {
             const langs = resolveOcrLanguages(
               ocrLangPresetRef.current,
               data.direction,
@@ -490,9 +499,27 @@ export function PdfToEpubApp() {
     ocrAbortRef.current?.abort();
   };
 
-  const handleRunOcr = async (jobId: string) => {
+  const handleRunOcr = async (
+    jobId: string,
+    rangeOverride?: { startPage?: number; endPage?: number }
+  ) => {
     const job = jobs.find((j) => j.id === jobId);
     if (!job || ocrJobId !== null) return;
+
+    const totalPages = job.extractedData?.pageCount ?? 1;
+    const savedRange = ocrRanges[jobId];
+    const startPage = Math.max(
+      1,
+      Math.min(totalPages, rangeOverride?.startPage ?? savedRange?.start ?? 1)
+    );
+    const endPage = Math.max(
+      startPage,
+      Math.min(
+        totalPages,
+        rangeOverride?.endPage ?? savedRange?.end ?? totalPages
+      )
+    );
+    const rangeCount = Math.max(1, endPage - startPage + 1);
 
     const controller = new AbortController();
     ocrAbortRef.current = controller;
@@ -507,8 +534,8 @@ export function PdfToEpubApp() {
               ocrNotice: null,
               progress: {
                 phase: "ocr",
-                currentPage: 1,
-                totalPages: j.extractedData?.pageCount ?? 1,
+                currentPage: 0,
+                totalPages: rangeCount,
                 percent: 4,
               },
             }
@@ -525,6 +552,8 @@ export function PdfToEpubApp() {
       const ocrData = await extractPdfWithOcr(job.file, {
         languages: langs,
         signal: controller.signal,
+        startPage,
+        endPage,
         onProgress: (progress) => {
           setJobs((prev) =>
             prev.map((j) => (j.id === jobId ? { ...j, progress } : j))
@@ -544,6 +573,8 @@ export function PdfToEpubApp() {
                     j.extractedData?.extractedCover ??
                     null,
                 },
+                title: j.title || ocrData.suggestedTitle,
+                author: j.author || ocrData.suggestedAuthor,
                 language: ocrData.suggestedLanguage,
                 usedOcr: ocrData.textQuality.status === "ok",
                 ocrNotice: null,
@@ -1046,6 +1077,83 @@ export function PdfToEpubApp() {
                           </select>
                         </div>
 
+                        {selectedJob.extractedData.pageCount > 1 && (() => {
+                          const total = selectedJob.extractedData.pageCount;
+                          const range = ocrRanges[selectedJob.id] ?? {
+                            start: 1,
+                            end: total,
+                          };
+                          return (
+                            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                              <span className="font-medium text-[#44403C] dark:text-[#D6CEC2]">
+                                {strings.ocrRangeLabel}
+                              </span>
+                              <div className="flex items-center gap-1.5">
+                                <label
+                                  htmlFor="ocr-start-page"
+                                  className="text-[11px] text-[#78716C] dark:text-[#A8A29E]"
+                                >
+                                  {strings.ocrFromLabel}
+                                </label>
+                                <input
+                                  id="ocr-start-page"
+                                  type="number"
+                                  min={1}
+                                  max={range.end}
+                                  value={range.start}
+                                  onChange={(e) => {
+                                    const nextStart = Math.max(
+                                      1,
+                                      Math.min(
+                                        range.end,
+                                        Number(e.target.value) || 1
+                                      )
+                                    );
+                                    setOcrRanges((prev) => ({
+                                      ...prev,
+                                      [selectedJob.id]: {
+                                        start: nextStart,
+                                        end: range.end,
+                                      },
+                                    }));
+                                  }}
+                                  className="w-16 rounded-md border border-[#DCD3C4] bg-[#FAF7F2] px-2 py-1 text-center text-xs tabular-nums text-[#1C1917] focus:border-[#9A3412] focus:outline-none dark:border-[#3A332C] dark:bg-[#141210] dark:text-[#F5F0E8]"
+                                />
+                                <label
+                                  htmlFor="ocr-end-page"
+                                  className="text-[11px] text-[#78716C] dark:text-[#A8A29E]"
+                                >
+                                  {strings.ocrToLabel}
+                                </label>
+                                <input
+                                  id="ocr-end-page"
+                                  type="number"
+                                  min={range.start}
+                                  max={total}
+                                  value={range.end}
+                                  onChange={(e) => {
+                                    const nextEnd = Math.max(
+                                      range.start,
+                                      Math.min(
+                                        total,
+                                        Number(e.target.value) || total
+                                      )
+                                    );
+                                    setOcrRanges((prev) => ({
+                                      ...prev,
+                                      [selectedJob.id]: {
+                                        start: range.start,
+                                        end: nextEnd,
+                                      },
+                                    }));
+                                  }}
+                                  className="w-16 rounded-md border border-[#DCD3C4] bg-[#FAF7F2] px-2 py-1 text-center text-xs tabular-nums text-[#1C1917] focus:border-[#9A3412] focus:outline-none dark:border-[#3A332C] dark:bg-[#141210] dark:text-[#F5F0E8]"
+                                />
+                              </div>
+                            </div>
+                          );
+                        })()}
+
                         <div className="flex items-center gap-2">
                           <button
                             type="button"
@@ -1061,7 +1169,18 @@ export function PdfToEpubApp() {
                             ) : (
                               <>
                                 <ScanText className="h-3.5 w-3.5" />
-                                {strings.reRunOcrButton}
+                                {(() => {
+                                  const total =
+                                    selectedJob.extractedData.pageCount;
+                                  const r = ocrRanges[selectedJob.id];
+                                  if (r && (r.start > 1 || r.end < total)) {
+                                    return strings.runOcrRangeButton(
+                                      r.start,
+                                      r.end
+                                    );
+                                  }
+                                  return strings.reRunOcrButton;
+                                })()}
                               </>
                             )}
                           </button>
@@ -1224,8 +1343,11 @@ export function PdfToEpubApp() {
                       bookTitle={selectedJob.title}
                       bookLanguage={selectedJob.language}
                       textQuality={selectedJob.extractedData.textQuality}
+                      pageCount={selectedJob.extractedData.pageCount}
                       strings={strings}
-                      onRunOcr={() => void handleRunOcr(selectedJob.id)}
+                      onRunOcr={(range) =>
+                        void handleRunOcr(selectedJob.id, range)
+                      }
                       onCancelOcr={handleCancelOcr}
                       isOcrRunning={ocrJobId === selectedJob.id}
                       usedOcr={Boolean(selectedJob.usedOcr)}

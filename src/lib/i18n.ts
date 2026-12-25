@@ -34,6 +34,12 @@ export interface UiStrings {
   statusCover: string;
   statusExtracting: (current: number, total: number) => string;
   statusOcr: (current: number, total: number) => string;
+  statusOcrDetailed: (
+    current: number,
+    total: number,
+    workers?: number,
+    etaSeconds?: number
+  ) => string;
   statusReady: string;
   bookDetailsHeading: string;
   noCoverLabel: string;
@@ -96,6 +102,13 @@ export interface UiStrings {
   cancelOcrButton: string;
   ocrRecoveredBadge: string;
   ocrCancelledNotice: string;
+  largeScannedNote: (pages: number) => string;
+  ocrRangeLabel: string;
+  ocrFromLabel: string;
+  ocrToLabel: string;
+  runOcrQuickTestButton: (n: number) => string;
+  runOcrAllPagesButton: (n: number) => string;
+  runOcrRangeButton: (from: number, to: number) => string;
   antiHallucinationNote: string;
   runOcrButton: string;
   runningOcrButton: string;
@@ -140,6 +153,23 @@ const EN_STRINGS: UiStrings = {
   statusCover: "Rendering Page 1 as Kindle cover…",
   statusExtracting: (c, t) => `Extracting page ${c} of ${t}`,
   statusOcr: (c, t) => `Running High-DPI OCR on page ${c} of ${t}…`,
+  statusOcrDetailed: (c, t, workers, etaSeconds) => {
+    const workerTag =
+      workers && workers > 1 ? ` (${workers} parallel workers)` : "";
+    let etaTag = "";
+    if (typeof etaSeconds === "number" && etaSeconds > 0) {
+      if (etaSeconds >= 60) {
+        const mins = Math.floor(etaSeconds / 60);
+        const secs = etaSeconds % 60;
+        etaTag = ` · ~${mins}m ${secs}s left`;
+      } else {
+        etaTag = ` · ~${etaSeconds}s left`;
+      }
+    }
+    return c <= 0
+      ? `Starting fast parallel OCR${workerTag}…`
+      : `High-DPI OCR: ${c}/${t} pages${workerTag}${etaTag}`;
+  },
   statusReady: "Ready for Kindle export",
   bookDetailsHeading: "Book Details",
   noCoverLabel: "No cover",
@@ -218,9 +248,17 @@ const EN_STRINGS: UiStrings = {
   cancelOcrButton: "Cancel OCR",
   ocrRecoveredBadge: "Recovered via 2.5× OCR",
   ocrCancelledNotice: "OCR was cancelled before completing.",
+  largeScannedNote: (pages) =>
+    `This scanned PDF has ${pages} pages, so Auto-OCR paused to keep your tab responsive. You can run fast parallel OCR on all pages or quick-test the first 20 pages first.`,
+  ocrRangeLabel: "OCR page range",
+  ocrFromLabel: "From",
+  ocrToLabel: "To",
+  runOcrQuickTestButton: (n) => `Quick test: First ${n} pages`,
+  runOcrAllPagesButton: (n) => `Run Fast Parallel OCR (All ${n} pages)`,
+  runOcrRangeButton: (from, to) => `Run Fast Parallel OCR (Pages ${from}–${to})`,
   antiHallucinationNote:
     "Tip: Re-export the source document as a standard Unicode PDF or run High-DPI OCR locally below (2.5× grayscale + adaptive binarization).",
-  runOcrButton: "Run High-DPI OCR (2.5× Arabic + English)",
+  runOcrButton: "Run Fast Parallel OCR (2.5×)",
   runningOcrButton: "Running OCR…",
   footerText:
     "Built strictly for .pdf (and PDF-only .zip) to .epub 3 conversion · Processed locally with PDF.js & JSZip",
@@ -264,6 +302,23 @@ const AR_STRINGS: UiStrings = {
   statusCover: "جارٍ تجهيز الصفحة الأولى كغلاف كيندل…",
   statusExtracting: (c, t) => `جارٍ استخراج الصفحة ${c} من ${t}`,
   statusOcr: (c, t) => `جارٍ تشغيل OCR عالي الدقة على الصفحة ${c} من ${t}…`,
+  statusOcrDetailed: (c, t, workers, etaSeconds) => {
+    const workerTag =
+      workers && workers > 1 ? ` (${workers} مسارات متوازية)` : "";
+    let etaTag = "";
+    if (typeof etaSeconds === "number" && etaSeconds > 0) {
+      if (etaSeconds >= 60) {
+        const mins = Math.floor(etaSeconds / 60);
+        const secs = etaSeconds % 60;
+        etaTag = ` · متبقي ~${mins}د ${secs}ث`;
+      } else {
+        etaTag = ` · متبقي ~${etaSeconds}ث`;
+      }
+    }
+    return c <= 0
+      ? `جارٍ بدء OCR المتوازي السريع${workerTag}…`
+      : `OCR عالي الدقة: ${c}/${t} صفحة${workerTag}${etaTag}`;
+  },
   statusReady: "جاهز للتصدير إلى كيندل",
   bookDetailsHeading: "بيانات الكتاب",
   noCoverLabel: "بدون غلاف",
@@ -342,9 +397,17 @@ const AR_STRINGS: UiStrings = {
   cancelOcrButton: "إلغاء OCR",
   ocrRecoveredBadge: "تمت الاستعادة عبر OCR 2.5×",
   ocrCancelledNotice: "تم إلغاء عملية OCR قبل اكتمالها.",
+  largeScannedNote: (pages) =>
+    `يحتوي هذا الكتاب الممسوح ضوئياً على ${pages} صفحة، لذلك تم إيقاف التشغيل التلقائي مؤقتاً للحفاظ على سرعة المتصفح. يمكنك تشغيل OCR المتوازي السريع لكل الصفحات أو اختبار أول 20 صفحة أولاً.`,
+  ocrRangeLabel: "نطاق صفحات OCR",
+  ocrFromLabel: "من",
+  ocrToLabel: "إلى",
+  runOcrQuickTestButton: (n) => `اختبار سريع: أول ${n} صفحة`,
+  runOcrAllPagesButton: (n) => `تشغيل OCR السريع المتوازي (كل ${n} صفحة)`,
+  runOcrRangeButton: (from, to) => `تشغيل OCR السريع (صفحات ${from}–${to})`,
   antiHallucinationNote:
     "نصيحة: أعد تصدير المستند بترميز Unicode قياسي أو شغّل التعرف الضوئي عالي الدقة (2.5×) محلياً أدناه.",
-  runOcrButton: "تشغيل OCR عالي الدقة (2.5× عربي + إنجليزي)",
+  runOcrButton: "تشغيل OCR السريع المتوازي (2.5×)",
   runningOcrButton: "جارٍ تشغيل OCR…",
   footerText:
     "مخصص حصرياً لتحويل ‎.pdf‎ (وأرشيف ‎.zip‎ يحتوي على PDF فقط) إلى ‎.epub 3‎ · معالجة محلية عبر PDF.js وJSZip",

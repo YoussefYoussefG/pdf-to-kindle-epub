@@ -6,6 +6,8 @@ export const SEND_TO_KINDLE_URL = "https://www.amazon.com/sendtokindle";
 
 export const MAX_BATCH_PDFS = 5;
 
+export const AUTO_OCR_MAX_PAGES = 40;
+
 export interface LanguageOption {
   code: string;
   label: string;

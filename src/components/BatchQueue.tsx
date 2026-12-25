@@ -215,9 +215,11 @@ export function BatchQueue({
                 : singleJob.progress.phase === "cover"
                 ? strings.statusCover
                 : singleJob.progress.phase === "ocr"
-                ? strings.statusOcr(
+                ? strings.statusOcrDetailed(
                     singleJob.progress.currentPage,
-                    singleJob.progress.totalPages
+                    singleJob.progress.totalPages,
+                    singleJob.progress.ocrWorkers,
+                    singleJob.progress.etaSeconds
                   )
                 : strings.statusExtracting(
                     singleJob.progress.currentPage,
@@ -353,9 +355,11 @@ export function BatchQueue({
                       </div>
                       {job.progress?.phase === "ocr" && (
                         <p className="text-[10px] text-[#9A3412] dark:text-[#FDBA74]">
-                          {strings.statusOcr(
+                          {strings.statusOcrDetailed(
                             job.progress.currentPage,
-                            job.progress.totalPages
+                            job.progress.totalPages,
+                            job.progress.ocrWorkers,
+                            job.progress.etaSeconds
                           )}
                         </p>
                       )}

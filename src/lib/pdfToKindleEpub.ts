@@ -60,6 +60,9 @@ export interface TextQualityReport {
 export interface OcrOptions {
   languages?: string[];
   signal?: AbortSignal;
+  startPage?: number;
+  endPage?: number;
+  maxWorkers?: number;
   onProgress?: (progress: ExtractionProgress) => void;
 }
 
@@ -81,6 +84,8 @@ export interface ExtractionProgress {
   currentPage: number;
   totalPages: number;
   percent: number;
+  etaSeconds?: number;
+  ocrWorkers?: number;
 }
 
 export interface ConversionOptions {
@@ -764,7 +769,16 @@ export function analyzeTextQuality(pages: ExtractedPage[]): TextQualityReport {
   };
 }
 
-function detectLanguageAndDirection(pages: ExtractedPage[]): {
+export interface LanguageMetadataHints {
+  title?: string;
+  author?: string;
+  fileName?: string;
+}
+
+export function detectLanguageAndDirection(
+  pages: ExtractedPage[],
+  metadataHints?: LanguageMetadataHints
+): {
   language: string;
   direction: TextDirection;
 } {
@@ -782,6 +796,28 @@ function detectLanguageAndDirection(pages: ExtractedPage[]): {
   const totalLetters = arabicCount + ltrCount;
   if (totalLetters > 0 && arabicCount / totalLetters >= 0.3) {
     return { language: "ar", direction: "rtl" };
+  }
+
+  // For image-only scanned PDFs (0 embedded text letters), fall back to PDF metadata & filename.
+  if (totalLetters === 0 && metadataHints) {
+    const titleAuthorText = normalizeArabicText(
+      `${metadataHints.title || ""} ${metadataHints.author || ""}`
+    );
+    const titleAuthorArabic = countMatches(titleAuthorText, ARABIC_LETTER_RE);
+    if (titleAuthorArabic >= 2) {
+      return { language: "ar", direction: "rtl" };
+    }
+
+    const combinedMetaText = normalizeArabicText(
+      `${metadataHints.title || ""} ${metadataHints.author || ""} ${
+        metadataHints.fileName || ""
+      }`
+    );
+    const metaArabic = countMatches(combinedMetaText, ARABIC_LETTER_RE);
+    const metaLtr = countMatches(combinedMetaText, LTR_LETTER_RE);
+    if (metaArabic >= 2 && metaArabic >= metaLtr * 0.25) {
+      return { language: "ar", direction: "rtl" };
+    }
   }
 
   return { language: "en", direction: "ltr" };
@@ -2604,9 +2640,33 @@ function dataUrlToBytes(dataUrl: string): Uint8Array {
   return bytes;
 }
 
-async function renderPageOneAsCover(
+/**
+ * Samples an RGBA image buffer to determine whether a rendered PDF page is
+ * mostly blank white (e.g. blank flyleaf pages common on scanned Arabic books).
+ */
+export function isImageDataMostlyBlank(
+  data: Uint8ClampedArray,
+  stride = 16
+): boolean {
+  const step = Math.max(1, stride) * 4;
+  let sampled = 0;
+  let nonWhite = 0;
+
+  for (let i = 0; i < data.length; i += step) {
+    const lum = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+    sampled += 1;
+    if (lum < 240) {
+      nonWhite += 1;
+    }
+  }
+
+  if (sampled === 0) return true;
+  return nonWhite / sampled < 0.012;
+}
+
+async function renderPageAsCover(
   pdfPage: PDFPageProxy
-): Promise<CoverImage | null> {
+): Promise<{ cover: CoverImage; isBlank: boolean } | null> {
   const baseViewport = pdfPage.getViewport({ scale: 1 });
   if (baseViewport.width <= 0 || baseViewport.height <= 0) return null;
 
@@ -2625,7 +2685,7 @@ async function renderPageOneAsCover(
   const canvas = document.createElement("canvas");
   canvas.width = width;
   canvas.height = height;
-  const ctx = canvas.getContext("2d");
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
   if (!ctx) return null;
 
   ctx.fillStyle = "#ffffff";
@@ -2637,6 +2697,14 @@ async function renderPageOneAsCover(
     background: "#ffffff",
   }).promise;
 
+  let isBlank = false;
+  try {
+    const imageData = ctx.getImageData(0, 0, width, height);
+    isBlank = isImageDataMostlyBlank(imageData.data);
+  } catch {
+    isBlank = false;
+  }
+
   const dataUrl = canvas.toDataURL("image/jpeg", 0.88);
   const bytes = dataUrlToBytes(dataUrl);
 
@@ -2644,11 +2712,14 @@ async function renderPageOneAsCover(
   canvas.height = 0;
 
   return {
-    bytes,
-    dataUrl,
-    mimeType: "image/jpeg",
-    width,
-    height,
+    cover: {
+      bytes,
+      dataUrl,
+      mimeType: "image/jpeg",
+      width,
+      height,
+    },
+    isBlank,
   };
 }
 
@@ -3494,6 +3565,8 @@ export async function extractPdfDocument(
 
     const pages: ExtractedPage[] = [];
     let extractedCover: CoverImage | null = null;
+    let foundNonBlankCover = false;
+    const maxCoverScanPage = Math.min(5, totalPages);
 
     for (let pageNumber = 1; pageNumber <= totalPages; pageNumber += 1) {
       const page = await pdf.getPage(pageNumber);
@@ -3588,20 +3661,30 @@ export async function extractPdfDocument(
         items,
       });
 
-      if (pageNumber === 1) {
-        onProgress?.({
-          phase: "cover",
-          currentPage: 1,
-          totalPages,
-          percent: Math.min(
-            92,
-            Math.round((1 / Math.max(1, totalPages)) * 82) + 8
-          ),
-        });
+      if (!foundNonBlankCover && pageNumber <= maxCoverScanPage) {
+        if (pageNumber === 1) {
+          onProgress?.({
+            phase: "cover",
+            currentPage: 1,
+            totalPages,
+            percent: Math.min(
+              92,
+              Math.round((1 / Math.max(1, totalPages)) * 82) + 8
+            ),
+          });
+        }
         try {
-          extractedCover = await renderPageOneAsCover(page);
+          const rendered = await renderPageAsCover(page);
+          if (rendered) {
+            if (pageNumber === 1 || !rendered.isBlank) {
+              extractedCover = rendered.cover;
+            }
+            if (!rendered.isBlank) {
+              foundNonBlankCover = true;
+            }
+          }
         } catch {
-          extractedCover = null;
+          if (pageNumber === 1) extractedCover = null;
         }
       }
 
@@ -3621,7 +3704,11 @@ export async function extractPdfDocument(
 
     const textQuality = analyzeTextQuality(pages);
     const { language: suggestedLanguage, direction } =
-      detectLanguageAndDirection(pages);
+      detectLanguageAndDirection(pages, {
+        title: suggestedTitle,
+        author: suggestedAuthor,
+        fileName: file.name,
+      });
 
     onProgress?.({
       phase: "done",
@@ -3654,11 +3741,11 @@ function createAbortError(): Error {
 }
 
 /**
- * High-DPI local OCR extraction using Tesseract.js (2.5x canvas scale ~250-300 DPI)
- * with grayscale + contrast + Otsu adaptive threshold binarization.
+ * High-DPI local OCR extraction using Tesseract.js parallel scheduler (up to 4 workers,
+ * 2.5x canvas scale ~250-300 DPI) with grayscale + contrast + Otsu adaptive threshold
+ * binarization. Supports page ranges, live ETA, and cancellation via AbortSignal.
  * Maps real Tesseract line bounding boxes back to PDF point coordinates so headings,
- * paragraph gaps, and margins are preserved. Supports cancellation via AbortSignal.
- * Immediately frees canvas memory after every page to prevent tab crashes on large books.
+ * paragraph gaps, and margins are preserved. Immediately frees canvas memory after each page.
  */
 export async function extractPdfWithOcr(
   file: File,
@@ -3669,15 +3756,13 @@ export async function extractPdfWithOcr(
     throw new Error("OCR extraction must run in the browser.");
   }
 
-  const ocrLanguages = Array.isArray(optionsOrLanguages)
-    ? optionsOrLanguages
-    : optionsOrLanguages.languages ?? ["ara"];
-  const signal = Array.isArray(optionsOrLanguages)
-    ? undefined
-    : optionsOrLanguages.signal;
-  const onProgress = Array.isArray(optionsOrLanguages)
-    ? legacyOnProgress
-    : optionsOrLanguages.onProgress;
+  const options: OcrOptions = Array.isArray(optionsOrLanguages)
+    ? { languages: optionsOrLanguages, onProgress: legacyOnProgress }
+    : optionsOrLanguages;
+
+  const ocrLanguages = options.languages ?? ["ara"];
+  const signal = options.signal;
+  const onProgress = options.onProgress;
 
   if (signal?.aborted) {
     throw createAbortError();
@@ -3710,129 +3795,236 @@ export async function extractPdfWithOcr(
   });
 
   const pdf = await loadingTask.promise;
-  let activePage = 0;
   const totalPages = pdf.numPages;
+  const fromPage = Math.max(1, Math.min(totalPages, options.startPage ?? 1));
+  const toPage = Math.max(
+    fromPage,
+    Math.min(totalPages, options.endPage ?? totalPages)
+  );
+  const pageNumbers: number[] = [];
+  for (let p = fromPage; p <= toPage; p += 1) {
+    pageNumbers.push(p);
+  }
+  const targetCount = pageNumbers.length;
 
-  let worker: Awaited<ReturnType<typeof tesseract.createWorker>> | null = null;
+  const hardwareThreads =
+    typeof navigator !== "undefined" && navigator.hardwareConcurrency
+      ? navigator.hardwareConcurrency
+      : 4;
+  const defaultWorkers = Math.max(
+    1,
+    Math.min(4, Math.floor(hardwareThreads / 2))
+  );
+  const workerCount = Math.max(
+    1,
+    Math.min(targetCount, options.maxWorkers ?? defaultWorkers)
+  );
+
+  let suggestedTitle = cleanTitleFromFilename(file.name);
+  let suggestedAuthor = "";
+  try {
+    const meta = await pdf.getMetadata();
+    const info = meta?.info as Record<string, unknown> | undefined;
+    if (
+      info &&
+      typeof info.Title === "string" &&
+      info.Title.trim().length > 0
+    ) {
+      suggestedTitle = normalizeArabicText(info.Title).trim();
+    }
+    if (
+      info &&
+      typeof info.Author === "string" &&
+      info.Author.trim().length > 0
+    ) {
+      suggestedAuthor = normalizeArabicText(info.Author).trim();
+    }
+  } catch {
+    // Metadata is optional.
+  }
+
+  const scheduler = tesseract.createScheduler();
 
   try {
     if (signal?.aborted) {
       throw createAbortError();
     }
 
-    worker = await tesseract.createWorker(
-      ocrLanguages,
-      tesseract.OEM.LSTM_ONLY,
-      {
-        logger: (msg) => {
-          if (msg.status === "recognizing text" && activePage > 0) {
-            const base = ((activePage - 1) / Math.max(1, totalPages)) * 88 + 8;
-            const slice = (1 / Math.max(1, totalPages)) * 88;
-            onProgress?.({
-              phase: "ocr",
-              currentPage: activePage,
-              totalPages,
-              percent: Math.min(97, Math.round(base + slice * (msg.progress || 0))),
-            });
-          }
-        },
-      }
+    onProgress?.({
+      phase: "ocr",
+      currentPage: 0,
+      totalPages: targetCount,
+      percent: 5,
+      ocrWorkers: workerCount,
+    });
+
+    const workers = await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        const w = await tesseract.createWorker(
+          ocrLanguages,
+          tesseract.OEM.LSTM_ONLY
+        );
+        await w.setParameters({ user_defined_dpi: "250" });
+        return w;
+      })
     );
 
     if (signal?.aborted) {
+      await Promise.all(workers.map((w) => w.terminate()));
       throw createAbortError();
     }
 
-    await worker.setParameters({ user_defined_dpi: "250" });
+    for (const w of workers) {
+      scheduler.addWorker(w);
+    }
 
-    const pages: ExtractedPage[] = [];
+    // Grab the first non-blank cover within pages 1..5 if available.
     let extractedCover: CoverImage | null = null;
+    const maxCoverScanPage = Math.min(5, totalPages);
+    for (let coverPage = 1; coverPage <= maxCoverScanPage; coverPage += 1) {
+      if (signal?.aborted) break;
+      try {
+        const p = await pdf.getPage(coverPage);
+        const rendered = await renderPageAsCover(p);
+        p.cleanup();
+        if (rendered) {
+          if (coverPage === 1 || !rendered.isBlank) {
+            extractedCover = rendered.cover;
+          }
+          if (!rendered.isBlank) {
+            break;
+          }
+        }
+      } catch {
+        // Ignore cover read error and continue.
+      }
+    }
+
     const OCR_SCALE = 2.5; // ~250-300 DPI for sharp Arabic & Latin OCR accuracy.
     const isArabicOnlyHint =
       ocrLanguages.includes("ara") && !ocrLanguages.includes("eng");
 
-    for (let pageNumber = 1; pageNumber <= totalPages; pageNumber += 1) {
-      if (signal?.aborted) {
-        throw createAbortError();
-      }
+    const results: Array<ExtractedPage | null> = new Array(targetCount).fill(
+      null
+    );
+    let nextIndex = 0;
+    let completedPages = 0;
+    const ocrStartTime = performance.now();
 
-      activePage = pageNumber;
-      const page = await pdf.getPage(pageNumber);
-      const baseViewport = page.getViewport({ scale: 1 });
-
-      if (pageNumber === 1) {
-        try {
-          extractedCover = await renderPageOneAsCover(page);
-        } catch {
-          extractedCover = null;
-        }
-      }
-
-      const ocrViewport = page.getViewport({ scale: OCR_SCALE });
-      const canvas = document.createElement("canvas");
-      canvas.width = Math.max(1, Math.floor(ocrViewport.width));
-      canvas.height = Math.max(1, Math.floor(ocrViewport.height));
-
-      const items: RawTextItem[] = [];
-      try {
-        const ctx = canvas.getContext("2d", { willReadFrequently: true });
-        if (ctx) {
-          ctx.fillStyle = "#ffffff";
-          ctx.fillRect(0, 0, canvas.width, canvas.height);
-        }
-
-        await page.render({
-          canvas,
-          viewport: ocrViewport,
-          background: "#ffffff",
-        }).promise;
-
-        preprocessCanvasForOcr(canvas);
-
+    const runWorkerLoop = async () => {
+      while (true) {
         if (signal?.aborted) {
           throw createAbortError();
         }
+        const idx = nextIndex;
+        if (idx >= targetCount) return;
+        nextIndex += 1;
 
-        const result = await worker.recognize(
-          canvas,
-          {},
-          { text: true, blocks: true }
-        );
+        const pageNumber = pageNumbers[idx];
+        const page = await pdf.getPage(pageNumber);
+        const baseViewport = page.getViewport({ scale: 1 });
+        const ocrViewport = page.getViewport({ scale: OCR_SCALE });
 
-        const blocks = result.data.blocks ?? [];
-        for (const block of blocks) {
-          for (const paragraph of block.paragraphs ?? []) {
-            for (const line of paragraph.lines ?? []) {
-              const lineText = (line.text || "")
-                .replace(/\r?\n/g, " ")
-                .trim();
-              if (!lineText) continue;
+        const canvas = document.createElement("canvas");
+        canvas.width = Math.max(1, Math.floor(ocrViewport.width));
+        canvas.height = Math.max(1, Math.floor(ocrViewport.height));
 
-              const bbox = line.bbox;
-              const rawHeightPx =
-                line.rowAttributes?.rowHeight || bbox.y1 - bbox.y0;
-              const pdfX = Math.max(0, bbox.x0 / OCR_SCALE);
-              const pdfWidth = Math.max(12, (bbox.x1 - bbox.x0) / OCR_SCALE);
-              const pdfY = baseViewport.height - bbox.y1 / OCR_SCALE;
-              const pdfHeight = Math.max(8, (bbox.y1 - bbox.y0) / OCR_SCALE);
-              const fontSize = Math.max(
-                8,
-                Math.min(48, (rawHeightPx / OCR_SCALE) * 0.85)
-              );
+        const items: RawTextItem[] = [];
+        try {
+          const ctx = canvas.getContext("2d", { willReadFrequently: true });
+          if (ctx) {
+            ctx.fillStyle = "#ffffff";
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+          }
 
+          await page.render({
+            canvas,
+            viewport: ocrViewport,
+            background: "#ffffff",
+          }).promise;
+
+          preprocessCanvasForOcr(canvas);
+
+          if (signal?.aborted) {
+            throw createAbortError();
+          }
+
+          const result = await scheduler.addJob(
+            "recognize",
+            canvas,
+            {},
+            { text: true, blocks: true }
+          );
+
+          const blocks = result.data.blocks ?? [];
+          for (const block of blocks) {
+            for (const paragraph of block.paragraphs ?? []) {
+              for (const line of paragraph.lines ?? []) {
+                const lineText = (line.text || "")
+                  .replace(/\r?\n/g, " ")
+                  .trim();
+                if (!lineText) continue;
+
+                const bbox = line.bbox;
+                const rawHeightPx =
+                  line.rowAttributes?.rowHeight || bbox.y1 - bbox.y0;
+                const pdfX = Math.max(0, bbox.x0 / OCR_SCALE);
+                const pdfWidth = Math.max(12, (bbox.x1 - bbox.x0) / OCR_SCALE);
+                const pdfY = baseViewport.height - bbox.y1 / OCR_SCALE;
+                const pdfHeight = Math.max(8, (bbox.y1 - bbox.y0) / OCR_SCALE);
+                const fontSize = Math.max(
+                  8,
+                  Math.min(48, (rawHeightPx / OCR_SCALE) * 0.85)
+                );
+
+                const rtlCount = countMatches(lineText, RTL_CHAR_RE);
+                const ltrCount = countMatches(lineText, LTR_LETTER_RE);
+                const isLineRtl =
+                  isArabicOnlyHint ||
+                  (rtlCount > 0 && rtlCount >= ltrCount * 0.6);
+
+                items.push({
+                  str: lineText,
+                  x: pdfX,
+                  y: pdfY,
+                  width: pdfWidth,
+                  height: pdfHeight,
+                  fontSize,
+                  fontName: "ocr",
+                  isBold: false,
+                  isItalic: false,
+                  isCode: false,
+                  hasEOL: true,
+                  dir: isLineRtl ? "rtl" : "ltr",
+                });
+              }
+            }
+          }
+
+          // Fallback if blocks output is empty for any reason.
+          if (items.length === 0 && result.data.text) {
+            const rawLines = result.data.text
+              .split(/\r?\n/)
+              .map((l) => l.trim())
+              .filter((l) => l.length > 0);
+            const lineStep =
+              rawLines.length > 0
+                ? Math.max(14, (baseViewport.height * 0.84) / rawLines.length)
+                : 16;
+
+            rawLines.forEach((lineText, lineIdx) => {
               const rtlCount = countMatches(lineText, RTL_CHAR_RE);
               const ltrCount = countMatches(lineText, LTR_LETTER_RE);
               const isLineRtl =
                 isArabicOnlyHint ||
                 (rtlCount > 0 && rtlCount >= ltrCount * 0.6);
-
               items.push({
                 str: lineText,
-                x: pdfX,
-                y: pdfY,
-                width: pdfWidth,
-                height: pdfHeight,
-                fontSize,
+                x: 72,
+                y: baseViewport.height * 0.9 - lineIdx * lineStep,
+                width: Math.max(60, baseViewport.width - 144),
+                height: 12,
+                fontSize: 12,
                 fontName: "ocr",
                 isBold: false,
                 isItalic: false,
@@ -3840,70 +4032,56 @@ export async function extractPdfWithOcr(
                 hasEOL: true,
                 dir: isLineRtl ? "rtl" : "ltr",
               });
-            }
-          }
-        }
-
-        // Fallback if blocks output is empty for any reason.
-        if (items.length === 0 && result.data.text) {
-          const rawLines = result.data.text
-            .split(/\r?\n/)
-            .map((l) => l.trim())
-            .filter((l) => l.length > 0);
-          const lineStep =
-            rawLines.length > 0
-              ? Math.max(14, (baseViewport.height * 0.84) / rawLines.length)
-              : 16;
-
-          rawLines.forEach((lineText, idx) => {
-            const rtlCount = countMatches(lineText, RTL_CHAR_RE);
-            const ltrCount = countMatches(lineText, LTR_LETTER_RE);
-            const isLineRtl =
-              isArabicOnlyHint ||
-              (rtlCount > 0 && rtlCount >= ltrCount * 0.6);
-            items.push({
-              str: lineText,
-              x: 72,
-              y: baseViewport.height * 0.9 - idx * lineStep,
-              width: Math.max(60, baseViewport.width - 144),
-              height: 12,
-              fontSize: 12,
-              fontName: "ocr",
-              isBold: false,
-              isItalic: false,
-              isCode: false,
-              hasEOL: true,
-              dir: isLineRtl ? "rtl" : "ltr",
             });
-          });
+          }
+        } finally {
+          // Release GPU/RAM canvas buffer immediately after each page.
+          canvas.width = 0;
+          canvas.height = 0;
+          page.cleanup();
         }
-      } finally {
-        // Release GPU/RAM canvas buffer immediately after each page.
-        canvas.width = 0;
-        canvas.height = 0;
-        page.cleanup();
+
+        results[idx] = {
+          pageNumber,
+          width: baseViewport.width,
+          height: baseViewport.height,
+          items,
+        };
+
+        completedPages += 1;
+        const elapsedMs = performance.now() - ocrStartTime;
+        const avgPerPageMs = elapsedMs / completedPages;
+        const remainingPages = Math.max(0, targetCount - completedPages);
+        const etaSeconds =
+          completedPages > 0 && remainingPages > 0
+            ? Math.max(1, Math.round((avgPerPageMs * remainingPages) / 1000))
+            : 0;
+
+        onProgress?.({
+          phase: "ocr",
+          currentPage: completedPages,
+          totalPages: targetCount,
+          percent: Math.min(
+            98,
+            Math.round((completedPages / Math.max(1, targetCount)) * 88) + 8
+          ),
+          etaSeconds,
+          ocrWorkers: workerCount,
+        });
       }
+    };
 
-      pages.push({
-        pageNumber,
-        width: baseViewport.width,
-        height: baseViewport.height,
-        items,
-      });
+    await Promise.all(
+      Array.from({ length: workerCount }, () => runWorkerLoop())
+    );
 
-      onProgress?.({
-        phase: "ocr",
-        currentPage: pageNumber,
-        totalPages,
-        percent: Math.min(
-          98,
-          Math.round((pageNumber / Math.max(1, totalPages)) * 88) + 8
-        ),
-      });
-    }
-
+    const pages = results.filter((p): p is ExtractedPage => p !== null);
     const textQuality = analyzeTextQuality(pages);
-    const detected = detectLanguageAndDirection(pages);
+    const detected = detectLanguageAndDirection(pages, {
+      title: suggestedTitle,
+      author: suggestedAuthor,
+      fileName: file.name,
+    });
     const suggestedLanguage =
       isArabicOnlyHint &&
       pages.some((p) =>
@@ -3916,9 +4094,11 @@ export async function extractPdfWithOcr(
 
     onProgress?.({
       phase: "done",
-      currentPage: totalPages,
-      totalPages,
+      currentPage: targetCount,
+      totalPages: targetCount,
       percent: 100,
+      etaSeconds: 0,
+      ocrWorkers: workerCount,
     });
 
     return {
@@ -3926,17 +4106,15 @@ export async function extractPdfWithOcr(
       fileSize: file.size,
       pageCount: totalPages,
       pages,
-      suggestedTitle: cleanTitleFromFilename(file.name),
-      suggestedAuthor: "",
+      suggestedTitle,
+      suggestedAuthor,
       suggestedLanguage,
       direction,
       textQuality,
       extractedCover,
     };
   } finally {
-    if (worker) {
-      await worker.terminate();
-    }
+    await scheduler.terminate();
     await loadingTask.destroy();
   }
 }

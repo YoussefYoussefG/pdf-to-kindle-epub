@@ -4,8 +4,10 @@ import {
   binarizeImageDataPixels,
   buildKindleEpubZip,
   decodePdfGlyphName,
+  detectLanguageAndDirection,
   escapeXml,
   inferFontStyles,
+  isImageDataMostlyBlank,
   mergeAdjacentSpans,
   normalizeArabicText,
   parsePdfFontGlyphTables,
@@ -498,5 +500,45 @@ describe("PDF /Differences glyph-name decoding (Apple Pages / AdobeNaskh Arabic 
 
     const report = analyzeTextQuality([page]);
     expect(report.status).toBe("ok");
+  });
+});
+
+describe("scanned Arabic PDF metadata language detection and blank cover skipping", () => {
+  it("detects AR/RTL from Arabic title/author/filename when a scanned PDF has zero text", () => {
+    const emptyPages: ExtractedPage[] = [
+      { pageNumber: 1, width: 595, height: 842, items: [] },
+      { pageNumber: 2, width: 595, height: 842, items: [] },
+    ];
+    expect(
+      detectLanguageAndDirection(emptyPages, {
+        title: "جاك لاكان وإغواء التحليل النفسي",
+        author: "جاك لاكان",
+        fileName: "Noor-Book.com جاك لاكان وإغواء التحليل النفسي 3 .pdf",
+      })
+    ).toEqual({ language: "ar", direction: "rtl" });
+
+    expect(
+      detectLanguageAndDirection(emptyPages, {
+        title: "Clean Architecture",
+        author: "Robert Martin",
+        fileName: "clean-architecture.pdf",
+      })
+    ).toEqual({ language: "en", direction: "ltr" });
+  });
+
+  it("identifies blank white flyleaf pages vs real book covers", () => {
+    // 200 all-white RGBA pixels
+    const white = new Uint8ClampedArray(200 * 4).fill(255);
+    expect(isImageDataMostlyBlank(white, 1)).toBe(true);
+
+    // 200 pixels with 20% dark ink/cover pixels
+    const cover = new Uint8ClampedArray(200 * 4).fill(255);
+    for (let i = 0; i < 40 * 4; i += 4) {
+      cover[i] = 30;
+      cover[i + 1] = 45;
+      cover[i + 2] = 90;
+      cover[i + 3] = 255;
+    }
+    expect(isImageDataMostlyBlank(cover, 1)).toBe(false);
   });
 });
