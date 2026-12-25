@@ -169,7 +169,7 @@ export function ChapterPreview({
                   <button
                     type="button"
                     onClick={onCancelOcr}
-                    className="inline-flex cursor-pointer items-center rounded-lg border border-amber-800/30 bg-white/80 px-3 py-1.5 text-[11px] font-medium text-amber-950 transition-colors hover:bg-white dark:border-amber-300/30 dark:bg-[#231F1B] dark:text-amber-100"
+                    className="inline-flex cursor-pointer items-center rounded-lg border border-amber-800/30 bg-white/80 px-3 py-1.5 text-[11px] font-medium text-amber-950 transition-colors hover:bg-white dark:border-amber-300/30 dark:bg-[#231F1B] dark:text-amber-100 dark:hover:bg-[#2E2924]"
                   >
                     {strings.cancelOcrButton}
                   </button>

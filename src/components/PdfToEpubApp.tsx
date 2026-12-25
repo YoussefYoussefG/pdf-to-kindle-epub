@@ -855,7 +855,7 @@ export function PdfToEpubApp() {
                                 )
                               }
                               placeholder={strings.titlePlaceholder}
-                              className="w-full rounded-lg border border-[#DCD3C4] bg-[#FAF7F2] px-3 py-2 text-sm text-[#1C1917] transition-colors placeholder:text-[#A8A29E] focus:border-[#9A3412] focus:bg-white focus:outline-none dark:border-[#3A332C] dark:bg-[#141210] dark:text-[#F5F0E8] dark:focus:border-[#EA580C]"
+                              className="w-full rounded-lg border border-[#DCD3C4] bg-[#FAF7F2] px-3 py-2 text-sm text-[#1C1917] transition-colors placeholder:text-[#A8A29E] focus:border-[#9A3412] focus:bg-white focus:outline-none dark:border-[#3A332C] dark:bg-[#141210] dark:text-[#F5F0E8] dark:focus:border-[#EA580C] dark:focus:bg-[#1B1815]"
                             />
                           </div>
 
@@ -879,7 +879,7 @@ export function PdfToEpubApp() {
                                 )
                               }
                               placeholder={strings.authorPlaceholder}
-                              className="w-full rounded-lg border border-[#DCD3C4] bg-[#FAF7F2] px-3 py-2 text-sm text-[#1C1917] transition-colors placeholder:text-[#A8A29E] focus:border-[#9A3412] focus:bg-white focus:outline-none dark:border-[#3A332C] dark:bg-[#141210] dark:text-[#F5F0E8] dark:focus:border-[#EA580C]"
+                              className="w-full rounded-lg border border-[#DCD3C4] bg-[#FAF7F2] px-3 py-2 text-sm text-[#1C1917] transition-colors placeholder:text-[#A8A29E] focus:border-[#9A3412] focus:bg-white focus:outline-none dark:border-[#3A332C] dark:bg-[#141210] dark:text-[#F5F0E8] dark:focus:border-[#EA580C] dark:focus:bg-[#1B1815]"
                             />
                           </div>
 
@@ -900,10 +900,14 @@ export function PdfToEpubApp() {
                                   e.target.value
                                 )
                               }
-                              className="w-full rounded-lg border border-[#DCD3C4] bg-[#FAF7F2] px-3 py-2 text-sm text-[#1C1917] transition-colors focus:border-[#9A3412] focus:bg-white focus:outline-none dark:border-[#3A332C] dark:bg-[#141210] dark:text-[#F5F0E8] dark:focus:border-[#EA580C]"
+                              className="w-full rounded-lg border border-[#DCD3C4] bg-[#FAF7F2] px-3 py-2 text-sm text-[#1C1917] transition-colors focus:border-[#9A3412] focus:bg-white focus:outline-none dark:border-[#3A332C] dark:bg-[#141210] dark:text-[#F5F0E8] dark:focus:border-[#EA580C] dark:focus:bg-[#1B1815]"
                             >
                               {LANGUAGE_OPTIONS.map((lang) => (
-                                <option key={lang.code} value={lang.code}>
+                                <option
+                                  key={lang.code}
+                                  value={lang.code}
+                                  className="bg-white text-[#1C1917] dark:bg-[#1E1B18] dark:text-[#F5F0E8]"
+                                >
                                   {lang.label} ({lang.code})
                                 </option>
                               ))}
