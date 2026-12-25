@@ -9,11 +9,9 @@ import {
   ImagePlus,
   Loader2,
   RotateCcw,
-  ScanText,
   X,
 } from "lucide-react";
 import {
-  AUTO_OCR_MAX_PAGES,
   LANGUAGE_OPTIONS,
   MAX_BATCH_PDFS,
   SEND_TO_KINDLE_URL,
@@ -51,16 +49,10 @@ const DEFAULT_OPTIONS: ConversionOptions = {
   includeCover: true,
 };
 
-export type OcrLanguagePreset = "auto" | "ara" | "ara+eng" | "eng";
-
-function resolveOcrLanguages(
-  preset: OcrLanguagePreset,
+function resolveAutoOcrLanguages(
   direction: "ltr" | "rtl",
   language: string
 ): string[] {
-  if (preset === "ara") return ["ara"];
-  if (preset === "ara+eng") return ["ara", "eng"];
-  if (preset === "eng") return ["eng"];
   return direction === "rtl" || language.toLowerCase().startsWith("ar")
     ? ["ara"]
     : ["eng"];
@@ -92,21 +84,6 @@ export function PdfToEpubApp() {
   const [isValidating, setIsValidating] = useState(false);
 
   const [options, setOptions] = useState<ConversionOptions>(DEFAULT_OPTIONS);
-  const [autoOcr, setAutoOcr] = useState(true);
-  const autoOcrRef = useRef(true);
-  useEffect(() => {
-    autoOcrRef.current = autoOcr;
-  }, [autoOcr]);
-
-  const [ocrLangPreset, setOcrLangPreset] = useState<OcrLanguagePreset>("auto");
-  const ocrLangPresetRef = useRef<OcrLanguagePreset>("auto");
-  useEffect(() => {
-    ocrLangPresetRef.current = ocrLangPreset;
-  }, [ocrLangPreset]);
-
-  const [ocrRanges, setOcrRanges] = useState<
-    Record<string, { start: number; end: number }>
-  >({});
 
   const [customCovers, setCustomCovers] = useState<Record<string, CoverImage>>(
     {}
@@ -172,13 +149,8 @@ export function PdfToEpubApp() {
             );
           });
 
-          if (
-            autoOcrRef.current &&
-            data.textQuality.status !== "ok" &&
-            data.pageCount <= AUTO_OCR_MAX_PAGES
-          ) {
-            const langs = resolveOcrLanguages(
-              ocrLangPresetRef.current,
+          if (data.textQuality.status !== "ok") {
+            const langs = resolveAutoOcrLanguages(
               data.direction,
               data.suggestedLanguage
             );
@@ -499,28 +471,11 @@ export function PdfToEpubApp() {
     ocrAbortRef.current?.abort();
   };
 
-  const handleRunOcr = async (
-    jobId: string,
-    rangeOverride?: { startPage?: number; endPage?: number }
-  ) => {
+  const handleRunOcr = async (jobId: string) => {
     const job = jobs.find((j) => j.id === jobId);
     if (!job || ocrJobId !== null) return;
 
     const totalPages = job.extractedData?.pageCount ?? 1;
-    const savedRange = ocrRanges[jobId];
-    const startPage = Math.max(
-      1,
-      Math.min(totalPages, rangeOverride?.startPage ?? savedRange?.start ?? 1)
-    );
-    const endPage = Math.max(
-      startPage,
-      Math.min(
-        totalPages,
-        rangeOverride?.endPage ?? savedRange?.end ?? totalPages
-      )
-    );
-    const rangeCount = Math.max(1, endPage - startPage + 1);
-
     const controller = new AbortController();
     ocrAbortRef.current = controller;
     setExportError(null);
@@ -535,7 +490,7 @@ export function PdfToEpubApp() {
               progress: {
                 phase: "ocr",
                 currentPage: 0,
-                totalPages: rangeCount,
+                totalPages,
                 percent: 4,
               },
             }
@@ -544,16 +499,13 @@ export function PdfToEpubApp() {
     );
 
     try {
-      const langs = resolveOcrLanguages(
-        ocrLangPresetRef.current,
+      const langs = resolveAutoOcrLanguages(
         job.extractedData?.direction ?? (job.language === "ar" ? "rtl" : "ltr"),
         job.language
       );
       const ocrData = await extractPdfWithOcr(job.file, {
         languages: langs,
         signal: controller.signal,
-        startPage,
-        endPage,
         onProgress: (progress) => {
           setJobs((prev) =>
             prev.map((j) => (j.id === jobId ? { ...j, progress } : j))
@@ -1034,167 +986,6 @@ export function PdfToEpubApp() {
                           checked={options.includeCover}
                           onChange={(val) => updateOption("includeCover", val)}
                         />
-
-                        <ToggleSwitch
-                          id="toggle-auto-ocr"
-                          label={strings.autoOcrToggleTitle}
-                          description={strings.autoOcrToggleDesc}
-                          checked={autoOcr}
-                          onChange={setAutoOcr}
-                          badge={
-                            selectedJob.usedOcr
-                              ? strings.ocrRecoveredBadge
-                              : undefined
-                          }
-                        />
-                      </div>
-
-                      {/* OCR language picker + manual re-run trigger */}
-                      <div className="mt-3.5 space-y-2 border-t border-[#E5DDD0] pt-3.5 dark:border-[#332E29]">
-                        <div className="flex items-center justify-between gap-2">
-                          <label
-                            htmlFor="ocr-language-select"
-                            className="text-xs font-medium text-[#44403C] dark:text-[#D6CEC2]"
-                          >
-                            {strings.ocrModeLabel}
-                          </label>
-                          <select
-                            id="ocr-language-select"
-                            value={ocrLangPreset}
-                            onChange={(e) =>
-                              setOcrLangPreset(
-                                e.target.value as OcrLanguagePreset
-                              )
-                            }
-                            className="rounded-lg border border-[#DCD3C4] bg-[#FAF7F2] px-2.5 py-1 text-xs text-[#1C1917] transition-colors focus:border-[#9A3412] focus:bg-white focus:outline-none dark:border-[#3A332C] dark:bg-[#141210] dark:text-[#F5F0E8] dark:focus:border-[#EA580C]"
-                          >
-                            <option value="auto">{strings.ocrLangAuto}</option>
-                            <option value="ara">{strings.ocrLangAra}</option>
-                            <option value="ara+eng">
-                              {strings.ocrLangAraEng}
-                            </option>
-                            <option value="eng">{strings.ocrLangEng}</option>
-                          </select>
-                        </div>
-
-                        {selectedJob.extractedData.pageCount > 1 && (() => {
-                          const total = selectedJob.extractedData.pageCount;
-                          const range = ocrRanges[selectedJob.id] ?? {
-                            start: 1,
-                            end: total,
-                          };
-                          return (
-                            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                              <span className="font-medium text-[#44403C] dark:text-[#D6CEC2]">
-                                {strings.ocrRangeLabel}
-                              </span>
-                              <div className="flex items-center gap-1.5">
-                                <label
-                                  htmlFor="ocr-start-page"
-                                  className="text-[11px] text-[#78716C] dark:text-[#A8A29E]"
-                                >
-                                  {strings.ocrFromLabel}
-                                </label>
-                                <input
-                                  id="ocr-start-page"
-                                  type="number"
-                                  min={1}
-                                  max={range.end}
-                                  value={range.start}
-                                  onChange={(e) => {
-                                    const nextStart = Math.max(
-                                      1,
-                                      Math.min(
-                                        range.end,
-                                        Number(e.target.value) || 1
-                                      )
-                                    );
-                                    setOcrRanges((prev) => ({
-                                      ...prev,
-                                      [selectedJob.id]: {
-                                        start: nextStart,
-                                        end: range.end,
-                                      },
-                                    }));
-                                  }}
-                                  className="w-16 rounded-md border border-[#DCD3C4] bg-[#FAF7F2] px-2 py-1 text-center text-xs tabular-nums text-[#1C1917] focus:border-[#9A3412] focus:outline-none dark:border-[#3A332C] dark:bg-[#141210] dark:text-[#F5F0E8]"
-                                />
-                                <label
-                                  htmlFor="ocr-end-page"
-                                  className="text-[11px] text-[#78716C] dark:text-[#A8A29E]"
-                                >
-                                  {strings.ocrToLabel}
-                                </label>
-                                <input
-                                  id="ocr-end-page"
-                                  type="number"
-                                  min={range.start}
-                                  max={total}
-                                  value={range.end}
-                                  onChange={(e) => {
-                                    const nextEnd = Math.max(
-                                      range.start,
-                                      Math.min(
-                                        total,
-                                        Number(e.target.value) || total
-                                      )
-                                    );
-                                    setOcrRanges((prev) => ({
-                                      ...prev,
-                                      [selectedJob.id]: {
-                                        start: range.start,
-                                        end: nextEnd,
-                                      },
-                                    }));
-                                  }}
-                                  className="w-16 rounded-md border border-[#DCD3C4] bg-[#FAF7F2] px-2 py-1 text-center text-xs tabular-nums text-[#1C1917] focus:border-[#9A3412] focus:outline-none dark:border-[#3A332C] dark:bg-[#141210] dark:text-[#F5F0E8]"
-                                />
-                              </div>
-                            </div>
-                          );
-                        })()}
-
-                        <div className="flex items-center gap-2">
-                          <button
-                            type="button"
-                            onClick={() => void handleRunOcr(selectedJob.id)}
-                            disabled={ocrJobId !== null}
-                            className="inline-flex flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-[#E5DDD0] bg-[#FAF7F2] px-3 py-2 text-xs font-medium text-[#44403C] transition-colors hover:border-[#CFC3AF] hover:text-[#1C1917] disabled:cursor-not-allowed disabled:opacity-55 dark:border-[#332E29] dark:bg-[#282420] dark:text-[#D6CEC2] dark:hover:border-[#4A433B]"
-                          >
-                            {ocrJobId === selectedJob.id ? (
-                              <>
-                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                                {strings.runningOcrButton}
-                              </>
-                            ) : (
-                              <>
-                                <ScanText className="h-3.5 w-3.5" />
-                                {(() => {
-                                  const total =
-                                    selectedJob.extractedData.pageCount;
-                                  const r = ocrRanges[selectedJob.id];
-                                  if (r && (r.start > 1 || r.end < total)) {
-                                    return strings.runOcrRangeButton(
-                                      r.start,
-                                      r.end
-                                    );
-                                  }
-                                  return strings.reRunOcrButton;
-                                })()}
-                              </>
-                            )}
-                          </button>
-
-                          {ocrJobId === selectedJob.id && (
-                            <button
-                              type="button"
-                              onClick={handleCancelOcr}
-                              className="cursor-pointer rounded-lg border border-[#E5DDD0] bg-white px-3 py-2 text-xs font-medium text-[#57534E] transition-colors hover:border-[#CFC3AF] hover:text-[#1C1917] dark:border-[#332E29] dark:bg-[#1E1B18] dark:text-[#A8A29E]"
-                            >
-                              {strings.cancelOcrButton}
-                            </button>
-                          )}
-                        </div>
                       </div>
                     </section>
 
@@ -1343,11 +1134,8 @@ export function PdfToEpubApp() {
                       bookTitle={selectedJob.title}
                       bookLanguage={selectedJob.language}
                       textQuality={selectedJob.extractedData.textQuality}
-                      pageCount={selectedJob.extractedData.pageCount}
                       strings={strings}
-                      onRunOcr={(range) =>
-                        void handleRunOcr(selectedJob.id, range)
-                      }
+                      onRunOcr={() => void handleRunOcr(selectedJob.id)}
                       onCancelOcr={handleCancelOcr}
                       isOcrRunning={ocrJobId === selectedJob.id}
                       usedOcr={Boolean(selectedJob.usedOcr)}

@@ -3943,53 +3943,107 @@ export async function extractPdfWithOcr(
             background: "#ffffff",
           }).promise;
 
-          preprocessCanvasForOcr(canvas);
-
-          if (signal?.aborted) {
-            throw createAbortError();
+          const ctxForBlank = canvas.getContext("2d", {
+            willReadFrequently: true,
+          });
+          let isBlankPage = false;
+          if (ctxForBlank) {
+            try {
+              const rawImage = ctxForBlank.getImageData(
+                0,
+                0,
+                canvas.width,
+                canvas.height
+              );
+              isBlankPage = isImageDataMostlyBlank(rawImage.data);
+            } catch {
+              isBlankPage = false;
+            }
           }
 
-          const result = await scheduler.addJob(
-            "recognize",
-            canvas,
-            {},
-            { text: true, blocks: true }
-          );
+          if (!isBlankPage) {
+            preprocessCanvasForOcr(canvas);
 
-          const blocks = result.data.blocks ?? [];
-          for (const block of blocks) {
-            for (const paragraph of block.paragraphs ?? []) {
-              for (const line of paragraph.lines ?? []) {
-                const lineText = (line.text || "")
-                  .replace(/\r?\n/g, " ")
-                  .trim();
-                if (!lineText) continue;
+            if (signal?.aborted) {
+              throw createAbortError();
+            }
 
-                const bbox = line.bbox;
-                const rawHeightPx =
-                  line.rowAttributes?.rowHeight || bbox.y1 - bbox.y0;
-                const pdfX = Math.max(0, bbox.x0 / OCR_SCALE);
-                const pdfWidth = Math.max(12, (bbox.x1 - bbox.x0) / OCR_SCALE);
-                const pdfY = baseViewport.height - bbox.y1 / OCR_SCALE;
-                const pdfHeight = Math.max(8, (bbox.y1 - bbox.y0) / OCR_SCALE);
-                const fontSize = Math.max(
-                  8,
-                  Math.min(48, (rawHeightPx / OCR_SCALE) * 0.85)
-                );
+            const result = await scheduler.addJob(
+              "recognize",
+              canvas,
+              {},
+              { text: true, blocks: true }
+            );
 
+            const blocks = result.data.blocks ?? [];
+            for (const block of blocks) {
+              for (const paragraph of block.paragraphs ?? []) {
+                for (const line of paragraph.lines ?? []) {
+                  const lineText = (line.text || "")
+                    .replace(/\r?\n/g, " ")
+                    .trim();
+                  if (!lineText) continue;
+
+                  const bbox = line.bbox;
+                  const rawHeightPx =
+                    line.rowAttributes?.rowHeight || bbox.y1 - bbox.y0;
+                  const pdfX = Math.max(0, bbox.x0 / OCR_SCALE);
+                  const pdfWidth = Math.max(12, (bbox.x1 - bbox.x0) / OCR_SCALE);
+                  const pdfY = baseViewport.height - bbox.y1 / OCR_SCALE;
+                  const pdfHeight = Math.max(8, (bbox.y1 - bbox.y0) / OCR_SCALE);
+                  const fontSize = Math.max(
+                    8,
+                    Math.min(48, (rawHeightPx / OCR_SCALE) * 0.85)
+                  );
+
+                  const rtlCount = countMatches(lineText, RTL_CHAR_RE);
+                  const ltrCount = countMatches(lineText, LTR_LETTER_RE);
+                  const isLineRtl =
+                    isArabicOnlyHint ||
+                    (rtlCount > 0 && rtlCount >= ltrCount * 0.6);
+
+                  items.push({
+                    str: lineText,
+                    x: pdfX,
+                    y: pdfY,
+                    width: pdfWidth,
+                    height: pdfHeight,
+                    fontSize,
+                    fontName: "ocr",
+                    isBold: false,
+                    isItalic: false,
+                    isCode: false,
+                    hasEOL: true,
+                    dir: isLineRtl ? "rtl" : "ltr",
+                  });
+                }
+              }
+            }
+
+            // Fallback if blocks output is empty for any reason.
+            if (items.length === 0 && result.data.text) {
+              const rawLines = result.data.text
+                .split(/\r?\n/)
+                .map((l) => l.trim())
+                .filter((l) => l.length > 0);
+              const lineStep =
+                rawLines.length > 0
+                  ? Math.max(14, (baseViewport.height * 0.84) / rawLines.length)
+                  : 16;
+
+              rawLines.forEach((lineText, lineIdx) => {
                 const rtlCount = countMatches(lineText, RTL_CHAR_RE);
                 const ltrCount = countMatches(lineText, LTR_LETTER_RE);
                 const isLineRtl =
                   isArabicOnlyHint ||
                   (rtlCount > 0 && rtlCount >= ltrCount * 0.6);
-
                 items.push({
                   str: lineText,
-                  x: pdfX,
-                  y: pdfY,
-                  width: pdfWidth,
-                  height: pdfHeight,
-                  fontSize,
+                  x: 72,
+                  y: baseViewport.height * 0.9 - lineIdx * lineStep,
+                  width: Math.max(60, baseViewport.width - 144),
+                  height: 12,
+                  fontSize: 12,
                   fontName: "ocr",
                   isBold: false,
                   isItalic: false,
@@ -3997,42 +4051,8 @@ export async function extractPdfWithOcr(
                   hasEOL: true,
                   dir: isLineRtl ? "rtl" : "ltr",
                 });
-              }
-            }
-          }
-
-          // Fallback if blocks output is empty for any reason.
-          if (items.length === 0 && result.data.text) {
-            const rawLines = result.data.text
-              .split(/\r?\n/)
-              .map((l) => l.trim())
-              .filter((l) => l.length > 0);
-            const lineStep =
-              rawLines.length > 0
-                ? Math.max(14, (baseViewport.height * 0.84) / rawLines.length)
-                : 16;
-
-            rawLines.forEach((lineText, lineIdx) => {
-              const rtlCount = countMatches(lineText, RTL_CHAR_RE);
-              const ltrCount = countMatches(lineText, LTR_LETTER_RE);
-              const isLineRtl =
-                isArabicOnlyHint ||
-                (rtlCount > 0 && rtlCount >= ltrCount * 0.6);
-              items.push({
-                str: lineText,
-                x: 72,
-                y: baseViewport.height * 0.9 - lineIdx * lineStep,
-                width: Math.max(60, baseViewport.width - 144),
-                height: 12,
-                fontSize: 12,
-                fontName: "ocr",
-                isBold: false,
-                isItalic: false,
-                isCode: false,
-                hasEOL: true,
-                dir: isLineRtl ? "rtl" : "ltr",
               });
-            });
+            }
           }
         } finally {
           // Release GPU/RAM canvas buffer immediately after each page.
