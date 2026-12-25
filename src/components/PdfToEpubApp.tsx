@@ -397,7 +397,7 @@ export function PdfToEpubApp() {
         (j) =>
           j.status === "ready" &&
           j.extractedData &&
-          j.extractedData.textQuality.status === "ok"
+          j.extractedData.textQuality.readableChars > 0
       ),
     [jobs]
   );
@@ -408,7 +408,7 @@ export function PdfToEpubApp() {
         (j) =>
           j.status === "ready" &&
           j.extractedData &&
-          j.extractedData.textQuality.status !== "ok"
+          j.extractedData.textQuality.readableChars === 0
       ).length,
     [jobs]
   );
@@ -580,8 +580,9 @@ export function PdfToEpubApp() {
     const job = jobs.find((j) => j.id === jobId);
     if (
       !job ||
+      job.status !== "ready" ||
       !job.extractedData ||
-      job.extractedData.textQuality.status !== "ok" ||
+      job.extractedData.textQuality.readableChars === 0 ||
       isBuildingSingle
     ) {
       return;
@@ -665,9 +666,19 @@ export function PdfToEpubApp() {
     setOptions((prev) => ({ ...prev, [key]: value }));
   };
 
-  const selectedIsUnreadable =
-    selectedJob?.extractedData !== null &&
-    selectedJob?.extractedData?.textQuality.status !== "ok";
+  const selectedIsProcessing =
+    selectedJob?.status === "processing" || selectedJob?.status === "queued";
+  const selectedHasQualityWarning = Boolean(
+    selectedJob?.extractedData &&
+      selectedJob.extractedData.textQuality.status !== "ok"
+  );
+  const selectedHasNoText = Boolean(
+    selectedJob?.extractedData &&
+      selectedJob.extractedData.textQuality.readableChars === 0 &&
+      (processedSelectedBook?.stats.totalWords ?? 0) === 0
+  );
+  const disableSingleDownload =
+    isBuildingSingle || selectedIsProcessing || selectedHasNoText;
 
   return (
     <div
@@ -1118,7 +1129,7 @@ export function PdfToEpubApp() {
                           <button
                             type="button"
                             onClick={handleDownloadSingle}
-                            disabled={isBuildingSingle || selectedIsUnreadable}
+                            disabled={disableSingleDownload}
                             className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-xl border border-[#9A3412]/30 bg-white px-5 py-3 text-sm font-semibold text-[#9A3412] shadow-xs transition-colors hover:bg-[#FBF1EA] disabled:cursor-not-allowed disabled:opacity-55 dark:border-[#EA580C]/40 dark:bg-[#1E1B18] dark:text-[#FDBA74] dark:hover:bg-[#261B15]"
                           >
                             {isBuildingSingle ? (
@@ -1129,7 +1140,9 @@ export function PdfToEpubApp() {
                             ) : (
                               <>
                                 <Download className="h-4 w-4" />
-                                {strings.downloadSelected}
+                                {selectedHasQualityWarning && !selectedHasNoText
+                                  ? strings.downloadAnywaySelected
+                                  : strings.downloadSelected}
                               </>
                             )}
                           </button>
@@ -1138,7 +1151,7 @@ export function PdfToEpubApp() {
                         <button
                           type="button"
                           onClick={handleDownloadSingle}
-                          disabled={isBuildingSingle || selectedIsUnreadable}
+                          disabled={disableSingleDownload}
                           className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-xl bg-[#9A3412] px-5 py-3.5 text-sm font-semibold text-white shadow-sm transition-colors hover:bg-[#7C2D12] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#9A3412]/50 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-55 dark:bg-[#C2410C] dark:hover:bg-[#9A3412]"
                         >
                           {isBuildingSingle ? (
@@ -1146,7 +1159,7 @@ export function PdfToEpubApp() {
                               <Loader2 className="h-4 w-4 animate-spin" />
                               {strings.packagingSingle}
                             </>
-                          ) : conversionComplete && !selectedIsUnreadable ? (
+                          ) : conversionComplete && !selectedHasQualityWarning ? (
                             <>
                               <CheckCircle2 className="h-4 w-4" />
                               {strings.downloadSingle}
@@ -1154,17 +1167,23 @@ export function PdfToEpubApp() {
                           ) : (
                             <>
                               <Download className="h-4 w-4" />
-                              {strings.downloadSingle}
+                              {selectedHasQualityWarning && !selectedHasNoText
+                                ? strings.downloadAnywaySingle
+                                : strings.downloadSingle}
                             </>
                           )}
                         </button>
                       )}
 
-                      {selectedIsUnreadable && (
+                      {selectedHasNoText ? (
                         <p className="text-center text-xs text-amber-800 dark:text-amber-300">
-                          {strings.downloadBlockedHint}
+                          {strings.downloadEmptyScanHint}
                         </p>
-                      )}
+                      ) : selectedHasQualityWarning ? (
+                        <p className="text-center text-xs text-amber-800 dark:text-amber-300">
+                          {strings.downloadWarningHint}
+                        </p>
+                      ) : null}
 
                       {jobs.length > 1 && unreadableCount > 0 && (
                         <p className="text-center text-[11px] text-amber-800 dark:text-amber-300">

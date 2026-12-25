@@ -276,7 +276,9 @@ export function BatchQueue({
             const isUnreadable =
               job.status === "ready" &&
               job.extractedData?.textQuality.status !== "ok";
-            const canDownload = job.status === "ready" && !isUnreadable;
+            const canDownload =
+              job.status === "ready" &&
+              (job.extractedData?.textQuality.readableChars ?? 0) > 0;
 
             return (
               <li

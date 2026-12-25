@@ -58,12 +58,16 @@ export interface UiStrings {
   toggleCoverTitle: string;
   toggleCoverDesc: string;
   downloadSingle: string;
+  downloadAnywaySingle: string;
   downloadSelected: string;
+  downloadAnywaySelected: string;
   packagingSingle: string;
   downloadAllZip: (n: number) => string;
   waitingForBatchZip: (completed: number, total: number) => string;
   packagingAllZip: (current: number, total: number) => string;
   downloadBlockedHint: string;
+  downloadWarningHint: string;
+  downloadEmptyScanHint: string;
   skippedUnreadableNote: (n: number) => string;
   nextStepPrefix: string;
   nextStepSuffix: string;
@@ -164,16 +168,22 @@ const EN_STRINGS: UiStrings = {
   toggleCoverDesc:
     "Embed Page 1 (or your custom image) using both EPUB 3 and EPUB 2 cover declarations.",
   downloadSingle: "Download Kindle EPUB",
+  downloadAnywaySingle: "Download Kindle EPUB Anyway",
   downloadSelected: "Download Selected EPUB",
+  downloadAnywaySelected: "Download Selected EPUB Anyway",
   packagingSingle: "Packaging Kindle EPUB 3…",
   downloadAllZip: (n) => `Download All Kindle EPUBs (${n}) as .zip`,
   waitingForBatchZip: (completed, total) =>
     `Extracting PDFs (${completed}/${total})…`,
   packagingAllZip: (c, t) => `Packaging EPUB ${c} of ${t}…`,
   downloadBlockedHint:
-    "Export disabled to prevent garbled or hallucinated text.",
+    "Quality warning detected — you can still download and send to Kindle, or run High-DPI OCR above for cleaner text.",
+  downloadWarningHint:
+    "Quality warning detected — you can still download and send to Kindle, or run High-DPI OCR above for cleaner text.",
+  downloadEmptyScanHint:
+    "No text layer found yet — run High-DPI OCR above to extract text before downloading.",
   skippedUnreadableNote: (n) =>
-    `${n} file(s) with unreadable/scanned text will be skipped from the ZIP.`,
+    `${n} empty scanned PDF(s) with no extracted text will be skipped from the ZIP.`,
   nextStepPrefix: "Next step: Drag this file into ",
   nextStepSuffix: " to send it to your Kindle.",
   donationMessage:
@@ -187,13 +197,13 @@ const EN_STRINGS: UiStrings = {
   moreBlocksNote: (shown, total) =>
     `Showing first ${shown} of ${total} blocks in Chapter 1 — full book is included in the EPUB download.`,
   noReadableText: "No readable text found in this chapter.",
-  unreadableBannerTitle: "Export blocked to avoid garbled or hallucinated text",
+  unreadableBannerTitle: "Text quality warning — High-DPI OCR recommended",
   scannedReason:
     "This PDF appears to be scanned images without an embedded Unicode text layer. Folio never guesses or invents text — please run OCR first.",
   corruptedReason:
     "This PDF uses non-Unicode or corrupted font encoding (missing ToUnicode CMap). Converting it directly would produce garbled symbols instead of real words.",
   arabicLigatureReason:
-    "This PDF has broken Arabic font encoding (Arabic ligatures mapped to random ASCII letters and numbers like 'ت58', 'CA', 'وأخSقيات'). Folio blocked raw extraction and recovers clean readable Arabic using High-DPI local OCR.",
+    "This PDF has broken Arabic font encoding (Arabic ligatures mapped to random ASCII letters and numbers like 'ت58', 'CA', 'وأخSقيات'). Folio recommends High-DPI local OCR for clean readable Arabic — or you can still download the EPUB as-is.",
   autoOcrNotice:
     "Broken font encoding or scanned pages detected — automatically recovering clean text with High-DPI local OCR (2.5×)…",
   autoOcrToggleTitle: "Auto-recover broken/scanned PDFs with OCR",
@@ -282,15 +292,22 @@ const AR_STRINGS: UiStrings = {
   toggleCoverDesc:
     "تضمين الصفحة الأولى (أو صورتك المخصصة) بتعريفات EPUB 3 وEPUB 2 للغلاف.",
   downloadSingle: "تنزيل كتاب كيندل EPUB",
+  downloadAnywaySingle: "تنزيل كتاب كيندل EPUB على أي حال",
   downloadSelected: "تنزيل الكتاب المحدد EPUB",
+  downloadAnywaySelected: "تنزيل الكتاب المحدد على أي حال",
   packagingSingle: "جارٍ تجهيز ملف EPUB 3…",
   downloadAllZip: (n) => `تنزيل كل كتب EPUB (${n}) في ملف ‎.zip‎`,
   waitingForBatchZip: (completed, total) =>
     `جارٍ استخراج الملفات (${completed}/${total})…`,
   packagingAllZip: (c, t) => `جارٍ تجهيز الكتاب ${c} من ${t}…`,
-  downloadBlockedHint: "تم إيقاف التصدير لتفادي إنتاج نص مشوّه أو غير صحيح.",
+  downloadBlockedHint:
+    "تم اكتشاف تحذير في جودة النص — ما زال بإمكانك التنزيل والإرسال إلى كيندل، أو تشغيل OCR عالي الدقة أعلاه لنص أنظف.",
+  downloadWarningHint:
+    "تم اكتشاف تحذير في جودة النص — ما زال بإمكانك التنزيل والإرسال إلى كيندل، أو تشغيل OCR عالي الدقة أعلاه لنص أنظف.",
+  downloadEmptyScanHint:
+    "لم يُعثر على طبقة نص بعد — شغّل OCR عالي الدقة أعلاه لاستخراج النص قبل التنزيل.",
   skippedUnreadableNote: (n) =>
-    `سيتم تخطي ${n} ملف بسبب نص غير قابل للقراءة أو ممسوح ضوئياً.`,
+    `سيتم تخطي ${n} ملف ممسوح ضوئياً فارغ بدون نص مستخرج من ملف ZIP.`,
   nextStepPrefix: "الخطوة التالية: اسحب هذا الملف إلى ",
   nextStepSuffix: " لإرساله إلى جهاز كيندل.",
   donationMessage:
@@ -304,13 +321,13 @@ const AR_STRINGS: UiStrings = {
   moreBlocksNote: (shown, total) =>
     `عرض أول ${shown} من أصل ${total} فقرة في الفصل الأول — الكتاب الكامل داخل ملف EPUB.`,
   noReadableText: "لم يُعثر على نص قابل للقراءة في هذا الفصل.",
-  unreadableBannerTitle: "تم إيقاف التصدير لتجنّب النص المشوّه أو المختلَق",
+  unreadableBannerTitle: "تحذير جودة النص — يُنصح بتشغيل OCR عالي الدقة",
   scannedReason:
     "يبدو أن ملف PDF هذا عبارة عن صور ممسوحة ضوئياً بدون طبقة نص Unicode. التطبيق لا يخترع نصوصاً أبداً — يرجى عمل OCR أولاً.",
   corruptedReason:
     "يستخدم هذا الملف ترميز خطوط غير قياسي أو تالف (خريطة ToUnicode مفقودة). تحويله مباشرة سينتج رموزاً مشوّهة بدلاً من كلمات حقيقية.",
   arabicLigatureReason:
-    "يحتوي هذا الملف على ترميز عربي تالف (تُحوَّل المقاطع العربية إلى أحرف وأرقام إنجليزية عشوائية مثل «ت58» و«CA» و«وأخSقيات»). أوقف فوليو الاستخراج المباشر ويعمل على استعادة نص عربي نظيف باستخدام OCR المحلي عالي الدقة.",
+    "يحتوي هذا الملف على ترميز عربي تالف (تُحوَّل المقاطع العربية إلى أحرف وأرقام إنجليزية عشوائية مثل «ت58» و«CA» و«وأخSقيات»). ينصح فوليو باستخدام OCR المحلي عالي الدقة للحصول على نص عربي نظيف — كما يمكنك تنزيل ملف EPUB كما هو.",
   autoOcrNotice:
     "تم اكتشاف ترميز تالف أو صفحات ممسوحة ضوئياً — جارٍ استعادة النص النظيف تلقائياً عبر OCR المحلي عالي الدقة (2.5×)…",
   autoOcrToggleTitle: "استعادة الملفات التالفة أو الممسوحة تلقائياً بـ OCR",
