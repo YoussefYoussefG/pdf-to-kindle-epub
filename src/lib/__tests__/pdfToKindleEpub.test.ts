@@ -526,10 +526,20 @@ describe("scanned Arabic PDF metadata language detection and blank cover skippin
     ).toEqual({ language: "en", direction: "ltr" });
   });
 
-  it("identifies blank white flyleaf pages vs real book covers", () => {
+  it("identifies blank white flyleaf pages vs sparse title pages and real book covers", () => {
     // 200 all-white RGBA pixels
     const white = new Uint8ClampedArray(200 * 4).fill(255);
     expect(isImageDataMostlyBlank(white, 1)).toBe(true);
+
+    // 1000 pixels with 7 dark ink pixels (0.7% — sparse Arabic title page) MUST NOT be skipped
+    const sparseTitle = new Uint8ClampedArray(1000 * 4).fill(255);
+    for (let i = 0; i < 7 * 4; i += 4) {
+      sparseTitle[i] = 20;
+      sparseTitle[i + 1] = 20;
+      sparseTitle[i + 2] = 20;
+      sparseTitle[i + 3] = 255;
+    }
+    expect(isImageDataMostlyBlank(sparseTitle, 1)).toBe(false);
 
     // 200 pixels with 20% dark ink/cover pixels
     const cover = new Uint8ClampedArray(200 * 4).fill(255);
@@ -540,5 +550,21 @@ describe("scanned Arabic PDF metadata language detection and blank cover skippin
       cover[i + 3] = 255;
     }
     expect(isImageDataMostlyBlank(cover, 1)).toBe(false);
+  });
+
+  it("skips Arabic ligature-ASCII collision check when analyzing OCR output", () => {
+    const ocrLikePage: ExtractedPage = {
+      pageNumber: 1,
+      width: 497,
+      height: 708,
+      items: [
+        makeItem({ str: "في عام 1953م انسحبت مجموعة من المحللين من جمعية باريس للتحليل النفسي", y: 650, dir: "rtl" }),
+        makeItem({ str: "ت58 ز 4 563 يسيا ماكورماك كواحدة من أجرأ الأصوات", y: 625, dir: "rtl" }),
+        makeItem({ str: "أh5 ليا BA راسك f5e دينة Yم58 يدجال58 يطانية", y: 600, dir: "rtl" }),
+      ],
+    };
+
+    expect(analyzeTextQuality([ocrLikePage]).status).toBe("corrupted_encoding");
+    expect(analyzeTextQuality([ocrLikePage], { isOcr: true }).status).toBe("ok");
   });
 });

@@ -63,6 +63,8 @@ export interface OcrOptions {
   startPage?: number;
   endPage?: number;
   maxWorkers?: number;
+  skipCover?: boolean;
+  onPartialPages?: (pages: ExtractedPage[], completedCount: number) => void;
   onProgress?: (progress: ExtractionProgress) => void;
 }
 
@@ -653,7 +655,10 @@ function detectArabicLigatureCorruption(pages: ExtractedPage[]): number[] {
  * Detects whether extracted PDF text is readable Unicode, an image-only scan,
  * or corrupted non-Unicode font encoding (so Folio never exports hallucinated/garbled text).
  */
-export function analyzeTextQuality(pages: ExtractedPage[]): TextQualityReport {
+export function analyzeTextQuality(
+  pages: ExtractedPage[],
+  options?: { isOcr?: boolean }
+): TextQualityReport {
   let totalNonSpace = 0;
   let readableChars = 0;
   let puaChars = 0;
@@ -742,22 +747,24 @@ export function analyzeTextQuality(pages: ExtractedPage[]): TextQualityReport {
     };
   }
 
-  const arabicLigaturePages = detectArabicLigatureCorruption(pages);
-  if (arabicLigaturePages.length > 0) {
-    return {
-      status: "corrupted_encoding",
-      reasonCode: "arabic_ligature_ascii_collision",
-      readableChars,
-      suspiciousRatio: Number(
-        Math.max(
-          suspiciousRatio,
-          arabicLigaturePages.length / Math.max(1, pages.length)
-        ).toFixed(3)
-      ),
-      corruptedPages: arabicLigaturePages,
-      reason:
-        "Broken Arabic PDF font encoding detected: Arabic ligatures are mapped to random ASCII letters and numbers inside words (common in Adobe InDesign/legacy Arabic PDFs). Recover cleanly using High-DPI local OCR.",
-    };
+  if (!options?.isOcr) {
+    const arabicLigaturePages = detectArabicLigatureCorruption(pages);
+    if (arabicLigaturePages.length > 0) {
+      return {
+        status: "corrupted_encoding",
+        reasonCode: "arabic_ligature_ascii_collision",
+        readableChars,
+        suspiciousRatio: Number(
+          Math.max(
+            suspiciousRatio,
+            arabicLigaturePages.length / Math.max(1, pages.length)
+          ).toFixed(3)
+        ),
+        corruptedPages: arabicLigaturePages,
+        reason:
+          "Broken Arabic PDF font encoding detected: Arabic ligatures are mapped to random ASCII letters and numbers inside words (common in Adobe InDesign/legacy Arabic PDFs). Recover cleanly using High-DPI local OCR.",
+      };
+    }
   }
 
   return {
@@ -2626,7 +2633,33 @@ export function preprocessCanvasForOcr(canvas: HTMLCanvasElement): void {
   const ctx = canvas.getContext("2d", { willReadFrequently: true });
   if (!ctx || canvas.width <= 0 || canvas.height <= 0) return;
   const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-  binarizeImageDataPixels(imageData.data);
+  const data = imageData.data;
+
+  // Check if the page already has a clean white background (e.g. crisp 1-bit JBIG2/CCITT scans).
+  const step = 16 * 4;
+  let sampled = 0;
+  let pureWhite = 0;
+  for (let i = 0; i < data.length; i += step) {
+    const lum = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+    sampled += 1;
+    if (lum >= 245) pureWhite += 1;
+  }
+
+  if (sampled > 0 && pureWhite / sampled >= 0.9) {
+    // Convert to clean grayscale without hard Otsu thresholding to preserve Arabic dot edges.
+    for (let i = 0; i < data.length; i += 4) {
+      const gray = Math.round(
+        0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2]
+      );
+      data[i] = gray;
+      data[i + 1] = gray;
+      data[i + 2] = gray;
+      data[i + 3] = 255;
+    }
+  } else {
+    binarizeImageDataPixels(data);
+  }
+
   ctx.putImageData(imageData, 0, 0);
 }
 
@@ -2646,7 +2679,8 @@ function dataUrlToBytes(dataUrl: string): Uint8Array {
  */
 export function isImageDataMostlyBlank(
   data: Uint8ClampedArray,
-  stride = 16
+  stride = 8,
+  threshold = 0.0015
 ): boolean {
   const step = Math.max(1, stride) * 4;
   let sampled = 0;
@@ -2661,7 +2695,7 @@ export function isImageDataMostlyBlank(
   }
 
   if (sampled === 0) return true;
-  return nonWhite / sampled < 0.012;
+  return nonWhite / sampled < threshold;
 }
 
 async function renderPageAsCover(
@@ -3531,6 +3565,8 @@ export async function extractPdfDocument(
     cMapUrl: "/cmaps/",
     cMapPacked: true,
     standardFontDataUrl: "/standard_fonts/",
+    wasmUrl: "/wasm/",
+    iccUrl: "/iccs/",
     useSystemFonts: true,
     fontExtraProperties: true,
   });
@@ -3571,17 +3607,20 @@ export async function extractPdfDocument(
     for (let pageNumber = 1; pageNumber <= totalPages; pageNumber += 1) {
       const page = await pdf.getPage(pageNumber);
       const viewport = page.getViewport({ scale: 1 });
-      // Resolve embedded font descriptors (FreeSerifBold, FreeSerifItalic, etc.) into page.commonObjs.
-      let opList: Awaited<ReturnType<PDFPageProxy["getOperatorList"]>> | null =
-        null;
-      try {
-        opList = await page.getOperatorList();
-      } catch {
-        // Non-fatal: fall back to textContent.styles + fontName heuristics.
-        opList = null;
-      }
       const textContent = await page.getTextContent();
       const styles = textContent.styles ?? {};
+
+      // Only resolve operator list when embedded text exists (avoids decoding huge scanned images).
+      let opList: Awaited<ReturnType<PDFPageProxy["getOperatorList"]>> | null =
+        null;
+      if (textContent.items.length > 0) {
+        try {
+          opList = await page.getOperatorList();
+        } catch {
+          // Non-fatal: fall back to textContent.styles + fontName heuristics.
+          opList = null;
+        }
+      }
 
       // Lossless path for Arabic fonts whose ligatures/marks lack /ToUnicode entries.
       let opItems: RawTextItem[] | null = null;
@@ -3791,6 +3830,8 @@ export async function extractPdfWithOcr(
     cMapUrl: "/cmaps/",
     cMapPacked: true,
     standardFontDataUrl: "/standard_fonts/",
+    wasmUrl: "/wasm/",
+    iccUrl: "/iccs/",
     useSystemFonts: true,
   });
 
@@ -3864,7 +3905,7 @@ export async function extractPdfWithOcr(
           ocrLanguages,
           tesseract.OEM.LSTM_ONLY
         );
-        await w.setParameters({ user_defined_dpi: "250" });
+        await w.setParameters({ user_defined_dpi: "180" });
         return w;
       })
     );
@@ -3880,23 +3921,25 @@ export async function extractPdfWithOcr(
 
     // Grab the first non-blank cover within pages 1..5 if available.
     let extractedCover: CoverImage | null = null;
-    const maxCoverScanPage = Math.min(5, totalPages);
-    for (let coverPage = 1; coverPage <= maxCoverScanPage; coverPage += 1) {
-      if (signal?.aborted) break;
-      try {
-        const p = await pdf.getPage(coverPage);
-        const rendered = await renderPageAsCover(p);
-        p.cleanup();
-        if (rendered) {
-          if (coverPage === 1 || !rendered.isBlank) {
-            extractedCover = rendered.cover;
+    if (!options.skipCover) {
+      const maxCoverScanPage = Math.min(5, totalPages);
+      for (let coverPage = 1; coverPage <= maxCoverScanPage; coverPage += 1) {
+        if (signal?.aborted) break;
+        try {
+          const p = await pdf.getPage(coverPage);
+          const rendered = await renderPageAsCover(p);
+          p.cleanup();
+          if (rendered) {
+            if (coverPage === 1 || !rendered.isBlank) {
+              extractedCover = rendered.cover;
+            }
+            if (!rendered.isBlank) {
+              break;
+            }
           }
-          if (!rendered.isBlank) {
-            break;
-          }
+        } catch {
+          // Ignore cover read error and continue.
         }
-      } catch {
-        // Ignore cover read error and continue.
       }
     }
 
@@ -4069,6 +4112,17 @@ export async function extractPdfWithOcr(
         };
 
         completedPages += 1;
+        if (
+          options.onPartialPages &&
+          (completedPages === 4 ||
+            completedPages === targetCount ||
+            completedPages % 10 === 0)
+        ) {
+          const partial = results.filter((p): p is ExtractedPage => p !== null);
+          if (partial.some((p) => p.items.length > 0)) {
+            options.onPartialPages(partial, completedPages);
+          }
+        }
         const elapsedMs = performance.now() - ocrStartTime;
         const avgPerPageMs = elapsedMs / completedPages;
         const remainingPages = Math.max(0, targetCount - completedPages);
@@ -4096,7 +4150,7 @@ export async function extractPdfWithOcr(
     );
 
     const pages = results.filter((p): p is ExtractedPage => p !== null);
-    const textQuality = analyzeTextQuality(pages);
+    const textQuality = analyzeTextQuality(pages, { isOcr: true });
     const detected = detectLanguageAndDirection(pages, {
       title: suggestedTitle,
       author: suggestedAuthor,

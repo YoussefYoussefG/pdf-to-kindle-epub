@@ -24,6 +24,7 @@ import {
 } from "@/lib/fileValidation";
 import { getUiStrings } from "@/lib/i18n";
 import {
+  analyzeTextQuality,
   buildBatchEpubsZip,
   buildKindleEpubBlob,
   extractPdfDocument,
@@ -33,6 +34,7 @@ import {
   sanitizeDownloadFilename,
   type ConversionOptions,
   type CoverImage,
+  type ExtractedPage,
 } from "@/lib/pdfToKindleEpub";
 import { BatchQueue, type BookJob } from "./BatchQueue";
 import { ChapterPreview } from "./ChapterPreview";
@@ -180,10 +182,36 @@ export function PdfToEpubApp() {
               )
             );
 
+            let latestPartialPages: ExtractedPage[] = [];
+            let latestCompletedCount = 0;
+
             try {
               const ocrData = await extractPdfWithOcr(nextJob.file, {
                 languages: langs,
                 signal: controller.signal,
+                skipCover: Boolean(data.extractedCover),
+                onPartialPages: (partialPages, completedCount) => {
+                  latestPartialPages = partialPages;
+                  latestCompletedCount = completedCount;
+                  const partialQuality = analyzeTextQuality(partialPages, {
+                    isOcr: true,
+                  });
+                  setJobs((prev) =>
+                    prev.map((j) =>
+                      j.id === jobId && j.extractedData
+                        ? {
+                            ...j,
+                            usedOcr: partialQuality.readableChars > 0,
+                            extractedData: {
+                              ...j.extractedData,
+                              pages: partialPages,
+                              textQuality: partialQuality,
+                            },
+                          }
+                        : j
+                    )
+                  );
+                },
                 onProgress: (progress) => {
                   setJobs((prev) =>
                     prev.map((j) => (j.id === jobId ? { ...j, progress } : j))
@@ -220,8 +248,18 @@ export function PdfToEpubApp() {
             } catch (ocrErr) {
               const isAbort =
                 ocrErr instanceof Error && ocrErr.name === "AbortError";
+              const partialQuality =
+                latestPartialPages.length > 0
+                  ? analyzeTextQuality(latestPartialPages, { isOcr: true })
+                  : null;
+              const keepPartial = Boolean(
+                isAbort && partialQuality && partialQuality.readableChars > 0
+              );
+
               setExportError(
-                isAbort
+                keepPartial
+                  ? `OCR stopped at ${latestCompletedCount}/${data.pageCount} pages. Preview & download are available for the pages converted so far.`
+                  : isAbort
                   ? stringsRef.current.ocrCancelledNotice
                   : ocrErr instanceof Error
                   ? ocrErr.message
@@ -233,11 +271,21 @@ export function PdfToEpubApp() {
                     ? {
                         ...j,
                         status: "ready",
-                        extractedData: data,
+                        usedOcr: keepPartial,
+                        extractedData:
+                          keepPartial && partialQuality
+                            ? {
+                                ...data,
+                                pages: latestPartialPages,
+                                textQuality: partialQuality,
+                              }
+                            : data,
                         ocrNotice: null,
                         progress: {
                           phase: "done",
-                          currentPage: data.pageCount,
+                          currentPage: keepPartial
+                            ? latestCompletedCount
+                            : data.pageCount,
                           totalPages: data.pageCount,
                           percent: 100,
                         },
@@ -358,14 +406,13 @@ export function PdfToEpubApp() {
     return jobs.find((j) => j.id === selectedJobId) ?? jobs[0];
   }, [jobs, selectedJobId]);
 
+  const selectedExtractedData = selectedJob?.extractedData ?? null;
+  const selectedTitle = selectedJob?.title ?? "";
+
   const processedSelectedBook = useMemo(() => {
-    if (!selectedJob?.extractedData) return null;
-    return processPdfToChapters(
-      selectedJob.extractedData,
-      options,
-      selectedJob.title
-    );
-  }, [selectedJob, options]);
+    if (!selectedExtractedData) return null;
+    return processPdfToChapters(selectedExtractedData, options, selectedTitle);
+  }, [selectedExtractedData, selectedTitle, options]);
 
   const activeCover = selectedJob
     ? options.includeCover
@@ -498,6 +545,9 @@ export function PdfToEpubApp() {
       )
     );
 
+    let latestPartialPages: ExtractedPage[] = [];
+    let latestCompletedCount = 0;
+
     try {
       const langs = resolveAutoOcrLanguages(
         job.extractedData?.direction ?? (job.language === "ar" ? "rtl" : "ltr"),
@@ -506,6 +556,29 @@ export function PdfToEpubApp() {
       const ocrData = await extractPdfWithOcr(job.file, {
         languages: langs,
         signal: controller.signal,
+        skipCover: Boolean(job.extractedData?.extractedCover),
+        onPartialPages: (partialPages, completedCount) => {
+          latestPartialPages = partialPages;
+          latestCompletedCount = completedCount;
+          const partialQuality = analyzeTextQuality(partialPages, {
+            isOcr: true,
+          });
+          setJobs((prev) =>
+            prev.map((j) =>
+              j.id === jobId && j.extractedData
+                ? {
+                    ...j,
+                    usedOcr: partialQuality.readableChars > 0,
+                    extractedData: {
+                      ...j.extractedData,
+                      pages: partialPages,
+                      textQuality: partialQuality,
+                    },
+                  }
+                : j
+            )
+          );
+        },
         onProgress: (progress) => {
           setJobs((prev) =>
             prev.map((j) => (j.id === jobId ? { ...j, progress } : j))
@@ -542,8 +615,18 @@ export function PdfToEpubApp() {
       );
     } catch (err) {
       const isAbort = err instanceof Error && err.name === "AbortError";
+      const partialQuality =
+        latestPartialPages.length > 0
+          ? analyzeTextQuality(latestPartialPages, { isOcr: true })
+          : null;
+      const keepPartial = Boolean(
+        isAbort && partialQuality && partialQuality.readableChars > 0
+      );
+
       setExportError(
-        isAbort
+        keepPartial
+          ? `OCR stopped at ${latestCompletedCount}/${totalPages} pages. Preview & download are available for the pages converted so far.`
+          : isAbort
           ? stringsRef.current.ocrCancelledNotice
           : err instanceof Error
           ? err.message
@@ -551,7 +634,28 @@ export function PdfToEpubApp() {
       );
       setJobs((prev) =>
         prev.map((j) =>
-          j.id === jobId ? { ...j, status: "ready", ocrNotice: null } : j
+          j.id === jobId
+            ? {
+                ...j,
+                status: "ready",
+                usedOcr: keepPartial ? true : j.usedOcr,
+                extractedData:
+                  keepPartial && partialQuality && j.extractedData
+                    ? {
+                        ...j.extractedData,
+                        pages: latestPartialPages,
+                        textQuality: partialQuality,
+                      }
+                    : j.extractedData,
+                ocrNotice: null,
+                progress: {
+                  phase: "done",
+                  currentPage: keepPartial ? latestCompletedCount : totalPages,
+                  totalPages,
+                  percent: 100,
+                },
+              }
+            : j
         )
       );
     } finally {
@@ -805,7 +909,7 @@ export function PdfToEpubApp() {
                           <button
                             type="button"
                             onClick={() => coverInputRef.current?.click()}
-                            className="inline-flex w-full cursor-pointer items-center justify-center gap-1 rounded-md border border-[#E5DDD0] bg-[#FAF7F2] px-2 py-1 text-[11px] font-medium text-[#44403C] transition-colors hover:border-[#CFC3AF] hover:text-[#1C1917] dark:border-[#332E29] dark:bg-[#282420] dark:text-[#D6CEC2] dark:hover:border-[#4A433B]"
+                            className="inline-flex w-full cursor-pointer items-center justify-center gap-1 rounded-md border border-[#E5DDD0] bg-[#FAF7F2] px-2 py-1 text-[11px] font-medium text-[#44403C] transition-colors hover:border-[#CFC3AF] hover:text-[#1C1917] dark:border-[#332E29] dark:bg-[#282420] dark:text-[#D6CEC2] dark:hover:border-[#4A433B] dark:hover:text-[#F5F0E8]"
                           >
                             <ImagePlus className="h-3 w-3 shrink-0" />
                             <span>{strings.customCoverButton}</span>

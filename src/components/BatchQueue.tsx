@@ -231,7 +231,7 @@ export function BatchQueue({
                 <button
                   type="button"
                   onClick={onCancelOcr}
-                  className="cursor-pointer rounded-md border border-[#E5DDD0] bg-[#FAF7F2] px-2 py-0.5 text-[11px] font-medium text-[#57534E] transition-colors hover:border-[#CFC3AF] hover:text-[#1C1917] dark:border-[#3A332C] dark:bg-[#282420] dark:text-[#D6CEC2]"
+                  className="cursor-pointer rounded-md border border-[#E5DDD0] bg-[#FAF7F2] px-2 py-0.5 text-[11px] font-medium text-[#57534E] transition-colors hover:border-[#CFC3AF] hover:text-[#1C1917] dark:border-[#3A332C] dark:bg-[#282420] dark:text-[#D6CEC2] dark:hover:border-[#4A433B] dark:hover:bg-[#332E29] dark:hover:text-[#F5F0E8]"
                 >
                   {strings.cancelOcrButton}
                 </button>

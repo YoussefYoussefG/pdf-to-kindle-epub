@@ -44,3 +44,23 @@ if (fs.existsSync(fontsSrc)) {
 } else {
   console.warn(`[copy-pdf-worker] Could not find ${fontsSrc}. Skipping.`);
 }
+
+// 4. WASM decoders (JBIG2, OpenJPEG, QCMS color management)
+const wasmSrc = path.join(pdfjsDir, "wasm");
+const wasmDest = path.join(publicDir, "wasm");
+if (fs.existsSync(wasmSrc)) {
+  fs.cpSync(wasmSrc, wasmDest, { recursive: true, force: true });
+  console.log("[copy-pdf-worker] Copied wasm -> public/wasm");
+} else {
+  console.warn(`[copy-pdf-worker] Could not find ${wasmSrc}. Skipping.`);
+}
+
+// 5. ICC color profiles
+const iccsSrc = path.join(pdfjsDir, "iccs");
+const iccsDest = path.join(publicDir, "iccs");
+if (fs.existsSync(iccsSrc)) {
+  fs.cpSync(iccsSrc, iccsDest, { recursive: true, force: true });
+  console.log("[copy-pdf-worker] Copied iccs -> public/iccs");
+} else {
+  console.warn(`[copy-pdf-worker] Could not find ${iccsSrc}. Skipping.`);
+}

@@ -5,7 +5,17 @@ import nextTs from "eslint-config-next/typescript";
 const eslintConfig = defineConfig([
   ...nextVitals,
   ...nextTs,
-  globalIgnores([".next/**", "out/**", "build/**", "next-env.d.ts", "public/pdf.worker.min.mjs"]),
+  globalIgnores([
+    ".next/**",
+    "out/**",
+    "build/**",
+    "next-env.d.ts",
+    "public/pdf.worker.min.mjs",
+    "public/wasm/**",
+    "public/cmaps/**",
+    "public/standard_fonts/**",
+    "public/iccs/**",
+  ]),
 ]);
 
 export default eslintConfig;
