@@ -613,7 +613,8 @@ function maybeReverseVisualPresentationForms(segment: string): string {
  */
 export function normalizeArabicText(text: string): string {
   if (!text) return text;
-  const repaired = repairStrictArabicMojibake(text);
+  const sanitized = sanitizeXmlText(text);
+  const repaired = repairStrictArabicMojibake(sanitized);
   const withoutControls = repaired.replace(STRAY_BIDI_CONTROLS, "");
   const normalizedArabic = withoutControls.replace(
     ARABIC_PRESENTATION_FORMS_RE,
@@ -630,6 +631,92 @@ export function normalizeArabicText(text: string): string {
     /([\u0621-\u064A\u066E-\u06D3])\u0640+(?=[\u0621-\u064A\u066E-\u06D3\u064B-\u065F])/g,
     "$1"
   );
+}
+
+function countOcrMixedGlueTokens(text: string): number {
+  let count = 0;
+  for (const tok of text.split(/\s+/)) {
+    const clean = tok.replace(/^[()[\]«»"'،؛؟.,!:-]+|[()[\]«»"'،؛؟.,!:-]+$/g, "");
+    if (!clean || /^\d{1,4}$/.test(clean)) continue;
+    if (
+      clean.length >= 3 &&
+      /[0-9]/.test(clean) &&
+      (/[A-Za-z/*#@^~|\\©:,\u0621-\u064A]/.test(clean))
+    ) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+/**
+ * Detects whether a line extracted by Arabic-only OCR likely contains embedded
+ * English/French text that was misread as random digits/symbols.
+ */
+export function isLikelyGarbledLatinInArabicOcr(
+  text: string,
+  confidence?: number
+): boolean {
+  if (!text) return false;
+  // Arabic-only OCR cannot read real Latin letters, so >= 2 ASCII/digit/symbol tokens
+  // (excluding clean standalone 4-digit years) strongly indicate a misread English/French citation.
+  let asciiTokens = 0;
+  for (const tok of text.split(/\s+/)) {
+    const clean = tok.replace(/^[()[\]«»"'،؛؟.,!:-]+|[()[\]«»"'،؛؟.,!:-]+$/g, "");
+    if (!clean || /^\d{1,4}$/.test(clean) || /^[\u0660-\u0669]{1,4}$/.test(clean)) {
+      continue;
+    }
+    if (/[A-Za-z0-9:*#@^~|\\©]{3,}/.test(clean)) {
+      asciiTokens += 1;
+    }
+  }
+  if (asciiTokens >= 2) return true;
+  if (countOcrMixedGlueTokens(text) >= 1) return true;
+
+  const asciiSymbolCount = (text.match(/[A-Za-z0-9:*#@^~|\\©]/g) || []).length;
+  if (typeof confidence === "number" && confidence < 55 && asciiSymbolCount >= 4) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Cleans scanner artifact symbols, Arabic-Indic zero periods, Latin commas/semicolons
+ * attached to Arabic letters, spacing before punctuation, and visually reversed parens.
+ */
+export function cleanOcrLineText(raw: string, isRtlLine: boolean): string {
+  let t = raw
+    .replace(/\r?\n/g, " ")
+    .replace(/[©®™¦§¤¬^~|`]+/g, " ")
+    .replace(/(?:^|\s)_+(?=\s|$)/g, " ")
+    .replace(/[ \t]+/g, " ")
+    .trim();
+
+  if (isRtlLine) {
+    // Trailing Arabic-Indic zero is frequently an OCR misread of the Arabic full stop dot.
+    t = t
+      .replace(/\s+\u0660(?=\s|$)/g, ".")
+      .replace(/([\u0621-\u064A\u066E-\u06D3])\s*\u0660$/g, "$1.")
+      .replace(/([\u0621-\u064A\u066E-\u06D3]),(?=\s|$)/g, "$1،")
+      .replace(/([\u0621-\u064A\u066E-\u06D3]);(?=\s|$)/g, "$1؛");
+  }
+
+  t = t.replace(/\s+([،؛؟.,!:])/g, "$1").replace(/[ \t]+/g, " ").trim();
+
+  if (isRtlLine) {
+    // Only flip visually reversed ")word(" pairs when the line's first paren is ")"
+    // and last paren is "(", so genuine adjacent "(الأول)و(الثاني)" stay untouched.
+    const parens = t.match(/[()]/g);
+    if (
+      parens &&
+      parens.length % 2 === 0 &&
+      parens[0] === ")" &&
+      parens[parens.length - 1] === "("
+    ) {
+      t = t.replace(/\)(?!\s)([^()\n]{1,40})(?<!\s)\(/g, "($1)");
+    }
+  }
+  return t;
 }
 
 /**
@@ -1874,8 +1961,8 @@ function classifyHeading(
     return null;
   }
 
-  // Reject lines ending in sentence punctuation unless short chapter keyword headings.
-  const endsWithSentencePunct = /[.!?؟]$/.test(text);
+  // Reject lines ending in sentence punctuation (incl. Arabic-Indic zero "٠") unless short chapter keyword headings.
+  const endsWithSentencePunct = /[.!?؟\u0660]$/.test(text);
   if (endsWithSentencePunct && !(isChapterKeyword && text.length <= 70)) {
     return null;
   }
@@ -1883,11 +1970,14 @@ function classifyHeading(
     return null;
   }
 
-  // Stricter heading thresholds for OCR lines so scan skew / tall ascenders never explode chapters.
+  // Stricter heading thresholds for OCR lines so scan skew / chronology entries never explode chapters.
   if (line.isOcr) {
-    if (ratio >= 1.52 && text.length <= 85) return "h1";
+    if (/^\s*[\d\u0660-\u0669]{1,4}\s*[:.]/.test(text) && !isChapterKeyword) {
+      return null;
+    }
+    if (ratio >= 1.52 && text.length <= 60) return "h1";
     if (ratio >= 1.25 && isChapterKeyword && text.length <= 90) return "h1";
-    if (ratio >= 1.32 && text.length <= 85) return "h2";
+    if (ratio >= 1.32 && text.length <= 60) return "h2";
     return null;
   }
 
@@ -1896,6 +1986,17 @@ function classifyHeading(
   }
 
   if (ratio >= 1.18 && isChapterKeyword && text.length <= 120) {
+    return "h1";
+  }
+
+  // Standalone same-size chapter/section keyword headings (e.g. "القسم الأول: خيانات العقل").
+  if (
+    !line.isOcr &&
+    isChapterKeyword &&
+    ratio >= 0.98 &&
+    text.length <= 70 &&
+    !endsWithSentencePunct
+  ) {
     return "h1";
   }
 
@@ -2073,15 +2174,18 @@ function buildContentBlocks(
   };
 
   // Detect blockquote lines: indented significantly past the column margin,
-  // excluding centered epigraphs/titles and standard 2em-indented single-line dialogue.
-  const blockquoteIndentThreshold = medianFontSize * 1.6;
-  const lineIsBlockquote = allLines.map((line, idx) => {
+  // excluding centered epigraphs/titles, standard 2em-indented single-line dialogue,
+  // and hanging-indent pages where >= 45% of body lines would look indented.
+  const rawBlockquote = allLines.map((line, idx) => {
     if (options.autoChapters && classifyHeading(line, medianFontSize) !== null) {
       return false;
     }
     if (detectListMarker(line.text, false) !== null) return false;
+    const threshold = line.isOcr
+      ? medianFontSize * 2.5
+      : medianFontSize * 1.6;
     const indent = getIndent(line);
-    if (indent < blockquoteIndentThreshold) return false;
+    if (indent < threshold) return false;
 
     const geo = getColGeo(line);
     const leftMargin = line.x - geo.left;
@@ -2101,10 +2205,8 @@ function buildContentBlocks(
       allLines[idx + 1].pageNumber === line.pageNumber &&
       allLines[idx + 1].columnIndex === line.columnIndex;
 
-    const prevAlsoIndented =
-      prevSameCol && getIndent(allLines[idx - 1]) >= blockquoteIndentThreshold;
-    const nextAlsoIndented =
-      nextSameCol && getIndent(allLines[idx + 1]) >= blockquoteIndentThreshold;
+    const prevAlsoIndented = prevSameCol && getIndent(allLines[idx - 1]) >= threshold;
+    const nextAlsoIndented = nextSameCol && getIndent(allLines[idx + 1]) >= threshold;
 
     // Avoid turning consecutive 1-line dialogue paragraphs (both short & terminal) into a blockquote.
     const isShortTerminal =
@@ -2144,6 +2246,28 @@ function buildContentBlocks(
     return false;
   });
 
+  // Clear blockquote flags for any (page, column) where >= 45% of body lines are flagged
+  // (typical of hanging-indent chronologies or slightly skewed scans).
+  const colBodyCounts = new Map<string, number>();
+  const colBqCounts = new Map<string, number>();
+  allLines.forEach((line, idx) => {
+    if (options.autoChapters && classifyHeading(line, medianFontSize) !== null) {
+      return;
+    }
+    const key = `${line.pageNumber}:${line.columnIndex}`;
+    colBodyCounts.set(key, (colBodyCounts.get(key) ?? 0) + 1);
+    if (rawBlockquote[idx]) {
+      colBqCounts.set(key, (colBqCounts.get(key) ?? 0) + 1);
+    }
+  });
+  const lineIsBlockquote = rawBlockquote.map((flag, idx) => {
+    if (!flag) return false;
+    const key = `${allLines[idx].pageNumber}:${allLines[idx].columnIndex}`;
+    const total = colBodyCounts.get(key) ?? 0;
+    const bq = colBqCounts.get(key) ?? 0;
+    return total > 0 && bq / total < 0.45;
+  });
+
   const blocks: ContentBlock[] = [];
   let prevLine: VisualLine | null = null;
   let prevBlockType: ContentBlockType | null = null;
@@ -2153,6 +2277,36 @@ function buildContentBlocks(
     let headingLevel = options.autoChapters
       ? classifyHeading(line, medianFontSize)
       : null;
+
+    // For same-size chapter/section keyword headings (native PDFs), require standalone context
+    // (first line of page, gap above >= 1.1x medianLineGap, or previous line ended short/terminal).
+    if (
+      headingLevel === "h1" &&
+      !line.isOcr &&
+      line.fontSize / medianFontSize < 1.18 &&
+      CHAPTER_KEYWORD_RE.test(line.text)
+    ) {
+      const prevSame =
+        prevLine !== null &&
+        prevLine.pageNumber === line.pageNumber &&
+        prevLine.columnIndex === line.columnIndex;
+      const gapAbove = prevSame && prevLine ? prevLine.y - line.y : Infinity;
+      const prevGeo = prevLine ? getColGeo(prevLine) : null;
+      const prevWidth =
+        prevLine && prevGeo
+          ? prevLine.isRtl
+            ? prevGeo.right - prevLine.x
+            : prevLine.endX - prevGeo.left
+          : 0;
+      const prevShortOrTerminal =
+        !prevLine ||
+        !prevGeo ||
+        TERMINAL_PUNCT_RE.test(prevLine.text) ||
+        prevWidth < prevGeo.width * 0.78;
+      if (prevSame && gapAbove < medianLineGap * 1.1 && !prevShortOrTerminal) {
+        headingLevel = null;
+      }
+    }
 
     // For OCR h1 headings, require vertical whitespace isolation (or first line / keyword)
     // so slightly skewed/tall body prose lines never trigger spurious chapter breaks.
@@ -2221,7 +2375,32 @@ function buildContentBlocks(
       DASH_MARKER_RE.test(allLines[i + 1].text);
     const allowDash = prevIsDash || nextIsDash || prevBlockType === "ul";
 
-    const listMatch = detectListMarker(line.text, allowDash);
+    const rawListMatch = detectListMarker(line.text, allowDash);
+    // Avoid ripping a lone stray "1. sentence..." out of prose into a 1-item <ol>.
+    let listMatch = rawListMatch;
+    if (rawListMatch && rawListMatch.listType === "ol" && prevBlockType !== "ol") {
+      const prevNum =
+        prevLine !== null &&
+        prevLine.pageNumber === line.pageNumber &&
+        prevLine.columnIndex === line.columnIndex &&
+        NUMBERED_MARKER_RE.test(prevLine.text);
+      let nextNum = false;
+      for (let k = i + 1; k <= Math.min(allLines.length - 1, i + 3); k += 1) {
+        if (
+          allLines[k].pageNumber !== line.pageNumber ||
+          allLines[k].columnIndex !== line.columnIndex
+        ) {
+          break;
+        }
+        if (NUMBERED_MARKER_RE.test(allLines[k].text)) {
+          nextNum = true;
+          break;
+        }
+      }
+      if (!prevNum && !nextNum) {
+        listMatch = null;
+      }
+    }
     if (listMatch) {
       const normalizedSpans = mergeAdjacentSpans(line.spans);
       const strippedSpans = stripSoftHyphensFromSpans(
@@ -2391,10 +2570,13 @@ function buildContentBlocks(
         shouldBreak = true;
       }
     } else {
+      const pageGap = line.pageNumber - prevLine.pageNumber;
       const startsLowercase = /^[a-z\u00E0-\u024F]/.test(line.text);
       if (
-        !startsLowercase &&
-        (isShortTerminalLine || (prevEndsWithTerminal && hasFirstLineIndent))
+        pageGap > 1 ||
+        prevWidth < prevGeo.width * 0.55 ||
+        (!startsLowercase &&
+          (isShortTerminalLine || (prevEndsWithTerminal && hasFirstLineIndent)))
       ) {
         shouldBreak = true;
       }
@@ -2512,11 +2694,21 @@ export function processPdfToChapters(
         const hasBodyContent = currentBlocks.some(
           (b) => b.type !== "h1" && b.type !== "h2"
         );
-        if (block.type === splitTag && currentBlocks.length > 0 && hasBodyContent) {
+        const isTinyFrontMatterStub =
+          chapters.length === 0 &&
+          !currentBlocks.some((b) => b.type === splitTag) &&
+          countWords(currentBlocks) < 25 &&
+          !currentBlocks.some((b) => b.type === "p" && b.text.length >= 100);
+        if (
+          block.type === splitTag &&
+          currentBlocks.length > 0 &&
+          hasBodyContent &&
+          !isTinyFrontMatterStub
+        ) {
           flushChapter();
           currentTitle = block.text.slice(0, 120);
           currentBlocks.push(block);
-        } else if (block.type === splitTag && currentBlocks.length === 0) {
+        } else if (block.type === splitTag) {
           currentTitle = block.text.slice(0, 120);
           currentBlocks.push(block);
         } else {
@@ -4455,6 +4647,74 @@ export async function extractPdfWithOcr(
   }
 
   const scheduler = tesseract.createScheduler();
+  const TESSDATA_STD_URL = "https://tessdata.projectnaptha.com/4.0.0";
+  let bilingualWorkerPromise: Promise<
+    Awaited<ReturnType<typeof tesseract.createWorker>>
+  > | null = null;
+  let bilingualQueue: Promise<unknown> = Promise.resolve();
+
+  const recognizeLineBilingual = (
+    sourceCanvas: HTMLCanvasElement,
+    bbox: { x0: number; y0: number; x1: number; y1: number }
+  ): Promise<{ text: string; confidence: number } | null> => {
+    const task = async (): Promise<{ text: string; confidence: number } | null> => {
+      if (signal?.aborted) return null;
+      if (!bilingualWorkerPromise) {
+        bilingualWorkerPromise = tesseract
+          .createWorker(["ara", "eng"], tesseract.OEM.LSTM_ONLY, {
+            langPath: TESSDATA_STD_URL,
+          })
+          .then(async (w) => {
+            await w.setParameters({ user_defined_dpi: "180" });
+            return w;
+          });
+      }
+      let bw: Awaited<ReturnType<typeof tesseract.createWorker>>;
+      try {
+        bw = await bilingualWorkerPromise;
+      } catch {
+        bilingualWorkerPromise = null;
+        return null;
+      }
+
+      const pad = 8;
+      const sx = Math.max(0, Math.floor(bbox.x0 - pad));
+      const sy = Math.max(0, Math.floor(bbox.y0 - pad));
+      const sw = Math.min(
+        sourceCanvas.width - sx,
+        Math.ceil(bbox.x1 - bbox.x0 + pad * 2)
+      );
+      const sh = Math.min(
+        sourceCanvas.height - sy,
+        Math.ceil(bbox.y1 - bbox.y0 + pad * 2)
+      );
+      if (sw < 16 || sh < 8) return null;
+
+      const cropCanvas = document.createElement("canvas");
+      cropCanvas.width = sw;
+      cropCanvas.height = sh;
+      try {
+        const cropCtx = cropCanvas.getContext("2d");
+        if (!cropCtx) return null;
+        cropCtx.fillStyle = "#ffffff";
+        cropCtx.fillRect(0, 0, sw, sh);
+        cropCtx.drawImage(sourceCanvas, sx, sy, sw, sh, 0, 0, sw, sh);
+
+        const res = await bw.recognize(cropCanvas);
+        const text = (res.data.text || "").replace(/\r?\n/g, " ").trim();
+        return text ? { text, confidence: res.data.confidence ?? 0 } : null;
+      } catch {
+        return null;
+      } finally {
+        cropCanvas.width = 0;
+        cropCanvas.height = 0;
+      }
+    };
+
+    const next = bilingualQueue.then(task, task);
+    bilingualQueue = next.catch(() => undefined);
+    return next;
+  };
 
   try {
     if (signal?.aborted) {
@@ -4473,7 +4733,8 @@ export async function extractPdfWithOcr(
       Array.from({ length: workerCount }, async () => {
         const w = await tesseract.createWorker(
           ocrLanguages,
-          tesseract.OEM.LSTM_ONLY
+          tesseract.OEM.LSTM_ONLY,
+          { langPath: TESSDATA_STD_URL }
         );
         await w.setParameters({ user_defined_dpi: "180" });
         return w;
@@ -4588,51 +4849,54 @@ export async function extractPdfWithOcr(
               { text: true, blocks: true }
             );
 
-            const cleanOcrLineText = (raw: string, isRtlLine: boolean): string => {
-              let t = raw
-                .replace(/\r?\n/g, " ")
-                .replace(/[ \t]+/g, " ")
-                .replace(/\s+([،؛؟.,!:])/g, "$1")
-                .trim();
-              if (isRtlLine) {
-                // Only flip visually reversed ")word(" pairs when the line's first paren is ")"
-                // and last paren is "(", so genuine adjacent "(الأول)و(الثاني)" stay untouched.
-                const parens = t.match(/[()]/g);
-                if (
-                  parens &&
-                  parens.length % 2 === 0 &&
-                  parens[0] === ")" &&
-                  parens[parens.length - 1] === "("
-                ) {
-                  t = t.replace(/\)(?!\s)([^()\n]{1,40})(?<!\s)\(/g, "($1)");
-                }
-              }
-              return t;
-            };
-
             const blocks = result.data.blocks ?? [];
             for (const block of blocks) {
               for (const paragraph of block.paragraphs ?? []) {
                 for (const line of paragraph.lines ?? []) {
-                  const rawLine = (line.text || "").replace(/\r?\n/g, " ").trim();
+                  let rawLine = (line.text || "").replace(/\r?\n/g, " ").trim();
                   if (!rawLine) continue;
 
-                  // Drop low-confidence border specks / scan artifacts with no real word.
+                  // Drop ultra-low-confidence publisher seal / graphic specks.
+                  const wordCount = rawLine.split(/\s+/).filter(Boolean).length;
                   const hasRealWord = /[A-Za-z\u0621-\u064A]{2,}/.test(rawLine);
-                  if (
-                    typeof line.confidence === "number" &&
-                    line.confidence < 25 &&
-                    !hasRealWord
-                  ) {
-                    continue;
+                  if (typeof line.confidence === "number") {
+                    if (line.confidence < 25 && !hasRealWord) continue;
+                    if (line.confidence < 22 && wordCount <= 2) continue;
                   }
 
                   const bbox = line.bbox;
+                  let lineConfidence = line.confidence ?? 0;
+
+                  // Lazy hybrid bilingual fallback: only re-OCR individual lines where Arabic-only
+                  // OCR emitted garbled Latin/digit/symbol artifacts (e.g. English/French citations).
+                  if (
+                    isArabicOnlyHint &&
+                    isLikelyGarbledLatinInArabicOcr(rawLine, line.confidence)
+                  ) {
+                    const fallback = await recognizeLineBilingual(canvas, bbox);
+                    if (fallback) {
+                      const origGlue = countOcrMixedGlueTokens(rawLine);
+                      const fbGlue = countOcrMixedGlueTokens(fallback.text);
+                      const fbHasLetters =
+                        /[A-Za-z\u0621-\u064A]{2,}/.test(fallback.text);
+                      if (
+                        fbHasLetters &&
+                        (fallback.confidence > lineConfidence + 3 ||
+                          fbGlue < origGlue)
+                      ) {
+                        rawLine = fallback.text;
+                        lineConfidence = fallback.confidence;
+                      }
+                    }
+                  }
+
                   const rtlCount = countMatches(rawLine, RTL_CHAR_RE);
                   const ltrCount = countMatches(rawLine, LTR_LETTER_RE);
                   const isLineRtl =
-                    isArabicOnlyHint ||
-                    (rtlCount > 0 && rtlCount >= ltrCount * 0.6);
+                    isArabicOnlyHint && ltrCount > rtlCount * 2
+                      ? false
+                      : isArabicOnlyHint ||
+                        (rtlCount > 0 && rtlCount >= ltrCount * 0.6);
 
                   const lineText = cleanOcrLineText(rawLine, isLineRtl);
                   if (!lineText) continue;
@@ -4814,6 +5078,14 @@ export async function extractPdfWithOcr(
       extractedCover,
     };
   } finally {
+    if (bilingualWorkerPromise) {
+      try {
+        const bw = await bilingualWorkerPromise;
+        await bw.terminate();
+      } catch {
+        // Ignore cleanup errors.
+      }
+    }
     await scheduler.terminate();
     await loadingTask.destroy();
   }

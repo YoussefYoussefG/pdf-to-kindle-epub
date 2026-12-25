@@ -2,8 +2,10 @@ import { describe, expect, it } from "vitest";
 import {
   analyzeTextQuality,
   buildKindleEpubZip,
+  cleanOcrLineText,
   escapeXml,
   inferFontStyles,
+  isLikelyGarbledLatinInArabicOcr,
   mergeAdjacentSpans,
   normalizeArabicText,
   processPdfToChapters,
@@ -428,5 +430,73 @@ describe("PDF-to-Kindle text-fidelity edge cases", () => {
     );
     const css = await zip.file("OEBPS/styles.css")!.async("string");
     expect(css).toContain("overflow-wrap: break-word;");
+  });
+
+  it("14. detects garbled Latin citations in Arabic OCR and cleans scanner artifact symbols", () => {
+    expect(isLikelyGarbledLatinInArabicOcr("1/00 201101060 1116")).toBe(true);
+    expect(isLikelyGarbledLatinInArabicOcr("-[3870178:12 50016:6")).toBe(true);
+    expect(isLikelyGarbledLatinInArabicOcr("(51*17) 86 لإام")).toBe(true);
+    expect(isLikelyGarbledLatinInArabicOcr("شهد عام 1953 تحولات فكرية كبرى في الفلسفة")).toBe(false);
+
+    expect(cleanOcrLineText("نص عربي © | ^ __ مع فاصلة, ونقطة ٠", true)).toBe(
+      "نص عربي مع فاصلة، ونقطة."
+    );
+    expect(cleanOcrLineText("(الأول)و(الثاني)", true)).toBe("(الأول)و(الثاني)");
+  });
+
+  it("15. avoids false blockquotes on hanging-indent chronology pages and lone stray 1. <ol> items", () => {
+    const chronoPage: ExtractedPage = {
+      pageNumber: 1,
+      width: 497,
+      height: 708,
+      items: [
+        makeItem({ str: "1953: ميلاد الجمعية الفرنسية للتحليل النفسي.", x: 250, y: 650, width: 200, fontName: "ocr", dir: "rtl" }),
+        makeItem({ str: "وفى يونيو يستقيل دانيل لاجاش من الجمعية.", x: 180, y: 630, width: 220, fontName: "ocr", dir: "rtl" }),
+        makeItem({ str: "1. وفى الثامن من يوليو يفتتح لاكان لقاء تدشين.", x: 180, y: 610, width: 220, fontName: "ocr", dir: "rtl" }),
+        makeItem({ str: "محاضرة عن الرمزى والخيالى والواقعى.", x: 180, y: 590, width: 220, fontName: "ocr", dir: "rtl" }),
+        makeItem({ str: "وبعد ذلك مباشرة يستمر السرد التاريخى.", x: 180, y: 570, width: 220, fontName: "ocr", dir: "rtl" }),
+      ],
+    };
+    const book = processPdfToChapters(
+      makeExtracted([chronoPage], { suggestedLanguage: "ar", direction: "rtl" }),
+      DEFAULT_OPTS
+    );
+    const types = book.chapters.flatMap((c) => c.blocks.map((b) => b.type));
+    expect(types).not.toContain("blockquote");
+    expect(types).not.toContain("ol");
+  });
+
+  it("16. promotes standalone same-size Arabic section headings, breaks across blank pages, and folds tiny front-matter stubs", () => {
+    const pages: ExtractedPage[] = [
+      {
+        pageNumber: 1,
+        width: 612,
+        height: 792,
+        items: [
+          makeItem({ str: "المشروع القومي للترجمة", x: 200, y: 700, width: 160, fontSize: 12, dir: "rtl" }),
+        ],
+      },
+      // Blank page 2 skipped -> page 3
+      {
+        pageNumber: 3,
+        width: 612,
+        height: 792,
+        items: [
+          makeItem({ str: "القسم الأول: خيانات العقل", x: 200, y: 700, width: 180, fontSize: 12, dir: "rtl" }),
+          makeItem({ str: "يرتكب العقل البشري خيانته الكبرى حين يتخلى عن صرامته النقدية في الفكر المعاصر.", x: 72, y: 660, width: 420, fontSize: 12, dir: "rtl" }),
+          makeItem({ str: "القسم الثاني: أصنام العدم", x: 200, y: 600, width: 180, fontSize: 12, dir: "rtl" }),
+          makeItem({ str: "تستمد اليقينيات قوتها من عجز الإنسان عن تقبل الفناء النهائي وغياب العدالة.", x: 72, y: 560, width: 420, fontSize: 12, dir: "rtl" }),
+        ],
+      },
+    ];
+    const book = processPdfToChapters(
+      makeExtracted(pages, { suggestedLanguage: "ar", direction: "rtl" }),
+      DEFAULT_OPTS
+    );
+    expect(book.stats.chapterCount).toBe(2);
+    expect(book.chapters[0].title).toContain("القسم الأول");
+    expect(book.chapters[1].title).toContain("القسم الثاني");
+    expect(book.chapters[0].blocks[0].type).toBe("p");
+    expect(book.chapters[0].blocks[0].text).toContain("المشروع القومي للترجمة");
   });
 });
