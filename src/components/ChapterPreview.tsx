@@ -14,6 +14,8 @@ import {
   isRtlLanguage,
   mergeAdjacentSpans,
   wrapArabicBidiSegments,
+  type BookLayoutMode,
+  type FixedLayoutPage,
   type InlineSpan,
   type ProcessedBook,
   type TextQualityReport,
@@ -31,6 +33,9 @@ interface ChapterPreviewProps {
   isOcrRunning?: boolean;
   usedOcr?: boolean;
   ocrNotice?: string | null;
+  layoutMode?: BookLayoutMode;
+  fixedPreviewPages?: FixedLayoutPage[];
+  totalPageCount?: number;
 }
 
 function renderInlineSpans(
@@ -71,6 +76,9 @@ export function ChapterPreview({
   isOcrRunning = false,
   usedOcr = false,
   ocrNotice = null,
+  layoutMode = "reflowable",
+  fixedPreviewPages = [],
+  totalPageCount = 0,
 }: ChapterPreviewProps) {
   const [showToc, setShowToc] = useState(false);
   const firstChapter = book.chapters[0];
@@ -84,6 +92,72 @@ export function ChapterPreview({
     : 0;
   const hasMoreBlocks = totalVisibleBlocks > 48;
   const isRtl = isRtlLanguage(bookLanguage) || book.direction === "rtl";
+
+  if (layoutMode === "fixed") {
+    const shownCount = fixedPreviewPages.length;
+    const totalCount = totalPageCount || shownCount;
+    return (
+      <section
+        aria-label={strings.fixedPreviewHeading}
+        className="flex flex-col overflow-hidden rounded-2xl border border-[#E5DDD0] bg-white shadow-xs transition-colors dark:border-[#332E29] dark:bg-[#1E1B18]"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E5DDD0] bg-[#FAF7F2] px-4 py-3 dark:border-[#332E29] dark:bg-[#181512]">
+          <div className="flex items-center gap-2">
+            <BookOpenText className="h-4 w-4 text-[#9A3412] dark:text-[#FDBA74]" />
+            <h2 className="text-xs font-semibold tracking-wide text-[#1C1917] uppercase dark:text-[#F5F0E8]">
+              {strings.fixedPreviewHeading}
+            </h2>
+            <span className="rounded-full bg-[#9A3412]/10 px-2 py-0.5 text-[10px] font-semibold text-[#9A3412] dark:bg-[#EA580C]/15 dark:text-[#FDBA74]">
+              {strings.pictureBookBadge}
+            </span>
+          </div>
+          <span className="text-xs text-[#57534E] tabular-nums dark:text-[#A8A29E]">
+            {totalCount} {totalCount === 1 ? strings.pageLabel : strings.pagesLabel}
+          </span>
+        </div>
+
+        <div className="editorial-scroll max-h-[640px] overflow-y-auto bg-[#F6F1E8] px-5 py-6 sm:px-7 dark:bg-[#141210]">
+          {fixedPreviewPages.length > 0 ? (
+            <div className="space-y-5">
+              {fixedPreviewPages.map((p) => (
+                <figure
+                  key={p.pageNumber}
+                  className="mx-auto overflow-hidden rounded-xl border border-[#E5DDD0] bg-white shadow-sm dark:border-[#332E29] dark:bg-[#1E1B18]"
+                >
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img
+                    src={p.dataUrl}
+                    alt={`Page ${p.pageNumber}`}
+                    className="block h-auto w-full"
+                  />
+                  <figcaption className="border-t border-[#E5DDD0]/80 bg-[#FAF7F2] px-3 py-1.5 text-center text-[11px] font-medium text-[#78716C] tabular-nums dark:border-[#2E2924] dark:bg-[#181512] dark:text-[#A8A29E]">
+                    {strings.pageLabel} {p.pageNumber} / {totalCount}
+                  </figcaption>
+                </figure>
+              ))}
+              {totalCount > shownCount && (
+                <p className="border-t border-dashed border-[#D6CEC2] pt-4 text-center text-xs text-[#78716C] dark:border-[#332E29] dark:text-[#8A8178]">
+                  {strings.fixedPreviewMoreNote(shownCount, totalCount)}
+                </p>
+              )}
+            </div>
+          ) : (
+            <div className="flex flex-col items-center justify-center gap-2 py-16 text-xs text-[#78716C] dark:text-[#A8A29E]">
+              <Loader2 className="h-5 w-5 animate-spin text-[#9A3412] dark:text-[#FDBA74]" />
+              <span>{strings.statusRenderingPages(1, Math.min(6, totalCount || 6))}</span>
+            </div>
+          )}
+        </div>
+
+        <div className="flex items-center justify-between gap-2 border-t border-[#E5DDD0] bg-[#FAF7F2] px-4 py-2 text-[11px] text-[#78716C] dark:border-[#332E29] dark:bg-[#181512] dark:text-[#8A8178]">
+          <span className="truncate" dir={isRtl ? "rtl" : "ltr"}>
+            {bookTitle.trim() || strings.titlePlaceholder}
+          </span>
+          <span className="shrink-0">{strings.fixedPreviewFooterTag}</span>
+        </div>
+      </section>
+    );
+  }
 
   return (
     <section

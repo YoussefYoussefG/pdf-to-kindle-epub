@@ -1,13 +1,17 @@
 import { describe, expect, it } from "vitest";
 import {
+  analyzePageVisualProfile,
   analyzeTextQuality,
+  buildFixedLayoutKindleEpubZip,
   buildKindleEpubZip,
+  classifyBookLayout,
   cleanOcrLineText,
   escapeXml,
   inferFontStyles,
   isLikelyGarbledLatinInArabicOcr,
   mergeAdjacentSpans,
   normalizeArabicText,
+  pickLayoutSamplePages,
   processPdfToChapters,
   renderSpansToXhtml,
   sanitizeXmlText,
@@ -16,7 +20,10 @@ import {
   type ConversionOptions,
   type ExtractedPage,
   type ExtractedPdfData,
+  type FixedLayoutPage,
+  type PageVisualProfile,
   type RawTextItem,
+  type TextQualityReport,
 } from "../pdfToKindleEpub";
 
 const DEFAULT_OPTS: ConversionOptions = {
@@ -674,5 +681,128 @@ describe("PDF-to-Kindle text-fidelity edge cases", () => {
     expect(nav).toContain('href="chapter-001.xhtml#page-1"');
     expect(nav).toContain('href="chapter-002.xhtml#page-2"');
     expect(nav).not.toContain('href="chapter-001.xhtml#page-2"');
+  });
+
+  it("19. classifies picture books vs B&W scans vs native text books and builds valid Fixed-Layout EPUB 3", async () => {
+    const okQuality: TextQualityReport = {
+      status: "ok",
+      reasonCode: "ok",
+      readableChars: 5000,
+      suspiciousRatio: 0,
+      corruptedPages: [],
+    };
+    const scannedQuality: TextQualityReport = {
+      status: "scanned",
+      reasonCode: "scanned",
+      readableChars: 0,
+      suspiciousRatio: 1,
+      corruptedPages: [1, 2, 3],
+    };
+    const mkProfile = (
+      pageNumber: number,
+      colorfulRatio: number,
+      nonWhiteRatio: number,
+      darkRatio: number,
+      aspectRatio: number
+    ): PageVisualProfile => ({
+      pageNumber,
+      width: Math.round(300 * aspectRatio),
+      height: 300,
+      aspectRatio,
+      colorfulRatio,
+      nonWhiteRatio,
+      darkRatio,
+    });
+
+    // Gate 1: Native text book with colorful images ALWAYS stays Reflowable.
+    const nativeRes = classifyBookLayout(
+      okQuality,
+      [mkProfile(2, 0.45, 0.6, 0.3, 1.32)],
+      50
+    );
+    expect(nativeRes.recommendedMode).toBe("reflowable");
+    expect(nativeRes.reason).toBe("native_text");
+
+    // Gate 2: B&W scanned text book (like Lacan 398p) stays Reflowable.
+    const bwProfiles = [20, 60, 120, 200, 280, 340].map((p) =>
+      mkProfile(p, 0.0, 0.1, 0.035, 0.71)
+    );
+    const bwRes = classifyBookLayout(scannedQuality, bwProfiles, 398);
+    expect(bwRes.recommendedMode).toBe("reflowable");
+    expect(bwRes.reason).toBe("scanned_text");
+
+    // Gate 4: Single colorful page inside a scanned B&W book does NOT trigger Fixed-Layout.
+    const mixedProfiles = [
+      mkProfile(5, 0.35, 0.5, 0.3, 0.71),
+      mkProfile(10, 0.0, 0.11, 0.03, 0.71),
+      mkProfile(15, 0.0, 0.09, 0.02, 0.71),
+      mkProfile(20, 0.0, 0.1, 0.03, 0.71),
+      mkProfile(25, 0.0, 0.12, 0.04, 0.71),
+      mkProfile(30, 0.0, 0.09, 0.03, 0.71),
+    ];
+    const mixedRes = classifyBookLayout(scannedQuality, mixedProfiles, 36);
+    expect(mixedRes.recommendedMode).toBe("reflowable");
+    expect(mixedRes.reason).toBe("scanned_text");
+
+    // Illustrated children's picture book (like The Cat in the Hat: 6/6 colorful, 1.32 spreads).
+    const kidsProfiles = [
+      mkProfile(5, 0.07, 0.15, 0.07, 1.32),
+      mkProfile(10, 0.19, 0.3, 0.25, 1.32),
+      mkProfile(15, 0.15, 0.25, 0.2, 1.32),
+      mkProfile(20, 0.2, 0.33, 0.26, 1.32),
+      mkProfile(25, 0.35, 0.49, 0.37, 1.32),
+      mkProfile(30, 0.59, 0.68, 0.64, 1.32),
+    ];
+    const kidsRes = classifyBookLayout(scannedQuality, kidsProfiles, 36);
+    expect(kidsRes.recommendedMode).toBe("fixed");
+    expect(kidsRes.reason).toBe("illustrated_color");
+    expect(kidsRes.isSpreadLandscape).toBe(true);
+    expect(kidsRes.confidence).toBe("high");
+
+    // Sampling always skips Page 1 and final page.
+    const samples = pickLayoutSamplePages(36);
+    expect(samples.length).toBe(6);
+    expect(samples).not.toContain(1);
+    expect(samples).not.toContain(36);
+    expect(pickLayoutSamplePages(2)).toEqual([]);
+
+    // Pixel analyzer distinguishes vivid color from yellowed paper.
+    const yellowBuf = new Uint8ClampedArray(100 * 4);
+    for (let i = 0; i < 100; i += 1) {
+      yellowBuf[i * 4] = 242;
+      yellowBuf[i * 4 + 1] = 235;
+      yellowBuf[i * 4 + 2] = 216;
+      yellowBuf[i * 4 + 3] = 255;
+    }
+    expect(analyzePageVisualProfile(yellowBuf, 10, 10, 2).colorfulRatio).toBe(0);
+
+    // Fixed-Layout EPUB 3 archive validation.
+    const fakeBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
+    const fixedPages: FixedLayoutPage[] = [
+      { pageNumber: 1, width: 1120, height: 1600, bytes: fakeBytes, dataUrl: "data:image/jpeg;base64,AAAA", mimeType: "image/jpeg" },
+      { pageNumber: 2, width: 1600, height: 1210, bytes: fakeBytes, dataUrl: "data:image/jpeg;base64,AAAA", mimeType: "image/jpeg" },
+    ];
+    const zip = buildFixedLayoutKindleEpubZip(
+      fixedPages,
+      { title: "The Cat in the Hat", author: "Dr. Seuss", language: "en", subject: "Children's Literature" },
+      { isSpreadLandscape: true }
+    );
+    const mt = await zip.file("mimetype")!.async("string");
+    expect(mt).toBe("application/epub+zip");
+    const opf = await zip.file("OEBPS/content.opf")!.async("string");
+    expect(opf).toContain('<meta property="rendition:layout">pre-paginated</meta>');
+    expect(opf).toContain('<meta property="rendition:spread">none</meta>');
+    expect(opf).toContain('<meta property="rendition:orientation">landscape</meta>');
+    expect(opf).toContain('<meta name="cover" content="page-img-001"/>');
+    expect(opf).toContain('properties="cover-image"');
+    expect(opf).not.toContain('href="cover.xhtml"');
+    const p1 = await zip.file("OEBPS/page-001.xhtml")!.async("string");
+    expect(p1).toContain('<meta name="viewport" content="width=1120, height=1600"/>');
+    const p2 = await zip.file("OEBPS/page-002.xhtml")!.async("string");
+    expect(p2).toContain('<meta name="viewport" content="width=1600, height=1210"/>');
+    const fxNav = await zip.file("OEBPS/nav.xhtml")!.async("string");
+    expect(fxNav).toContain('epub:type="page-list"');
+    expect(fxNav).toContain('href="page-001.xhtml"');
+    expect(fxNav).toContain('href="page-002.xhtml"');
   });
 });

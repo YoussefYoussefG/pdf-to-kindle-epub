@@ -97,6 +97,44 @@ export interface OcrOptions {
   onProgress?: (progress: ExtractionProgress) => void;
 }
 
+export type BookLayoutMode = "reflowable" | "fixed";
+
+export interface PageVisualProfile {
+  pageNumber: number;
+  width: number;
+  height: number;
+  aspectRatio: number;
+  colorfulRatio: number;
+  nonWhiteRatio: number;
+  darkRatio: number;
+}
+
+export interface LayoutAnalysis {
+  recommendedMode: BookLayoutMode;
+  confidence: "high" | "medium" | "low";
+  reason:
+    | "native_text"
+    | "illustrated_color"
+    | "illustrated_spreads"
+    | "illustrated_artwork"
+    | "scanned_text"
+    | "too_few_pages";
+  illustratedPageRatio: number;
+  avgColorfulRatio: number;
+  avgAspectRatio: number;
+  sampledPages: number;
+  isSpreadLandscape: boolean;
+}
+
+export interface FixedLayoutPage {
+  pageNumber: number;
+  width: number;
+  height: number;
+  bytes: Uint8Array;
+  dataUrl: string;
+  mimeType: "image/jpeg";
+}
+
 export interface ExtractedPdfData {
   fileName: string;
   fileSize: number;
@@ -110,10 +148,11 @@ export interface ExtractedPdfData {
   extractedCover: CoverImage | null;
   outline?: ExtractedOutlineItem[];
   metadataSubject?: string;
+  layoutAnalysis?: LayoutAnalysis;
 }
 
 export interface ExtractionProgress {
-  phase: "loading" | "extracting" | "cover" | "ocr" | "done";
+  phase: "loading" | "extracting" | "cover" | "ocr" | "rendering" | "done";
   currentPage: number;
   totalPages: number;
   percent: number;
@@ -3868,6 +3907,645 @@ export function buildKindleEpubZip(
 }
 
 /**
+ * Analyzes an RGBA canvas buffer for vivid color, non-white ink coverage, and
+ * dark artwork density so Folio can distinguish illustrated picture books /
+ * comics from plain black-and-white scanned text books.
+ */
+export function analyzePageVisualProfile(
+  data: Uint8ClampedArray,
+  width: number,
+  height: number,
+  pageNumber: number
+): PageVisualProfile {
+  const totalPixels = Math.max(1, width * height);
+  const stride = 2;
+  let sampled = 0;
+  let colorful = 0;
+  let nonWhite = 0;
+  let dark = 0;
+
+  for (let p = 0; p < totalPixels; p += stride) {
+    const idx = p * 4;
+    const r = data[idx];
+    const g = data[idx + 1];
+    const b = data[idx + 2];
+    const mx = r > g ? (r > b ? r : b) : g > b ? g : b;
+    const mn = r < g ? (r < b ? r : b) : g < b ? g : b;
+    const diff = mx - mn;
+    const sat = mx > 0 ? diff / mx : 0;
+    const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+
+    sampled += 1;
+    if (lum < 235) nonWhite += 1;
+    if (lum < 120) dark += 1;
+    // Vivid saturated color — ignores pure B&W and subtle yellowed scan paper.
+    if (diff >= 32 && sat >= 0.25) colorful += 1;
+  }
+
+  const denom = Math.max(1, sampled);
+  return {
+    pageNumber,
+    width,
+    height,
+    aspectRatio: width / Math.max(1, height),
+    colorfulRatio: colorful / denom,
+    nonWhiteRatio: nonWhite / denom,
+    darkRatio: dark / denom,
+  };
+}
+
+/**
+ * Selects up to 6 evenly spaced interior pages (always skipping Page 1 cover
+ * and the final back-cover page) for fast visual layout classification.
+ */
+export function pickLayoutSamplePages(totalPages: number): number[] {
+  if (totalPages <= 2) return [];
+  if (totalPages <= 8) {
+    const out: number[] = [];
+    for (let p = 2; p <= totalPages - 1 && out.length < 6; p += 1) {
+      out.push(p);
+    }
+    return out;
+  }
+  const start = Math.max(2, Math.floor(totalPages * 0.15));
+  const end = Math.min(totalPages - 1, Math.ceil(totalPages * 0.85));
+  const count = 6;
+  const picked = new Set<number>();
+  for (let i = 0; i < count; i += 1) {
+    const ratio = i / (count - 1);
+    picked.add(Math.round(start + (end - start) * ratio));
+  }
+  return Array.from(picked).sort((a, b) => a - b);
+}
+
+/**
+ * 4-signal layout classifier separating Reflowable books (native text books,
+ * books with full-page interior figures, and B&W scanned text books) from
+ * Fixed-Layout illustrated books (children's picture books, comics, spreads).
+ */
+export function classifyBookLayout(
+  textQuality: TextQualityReport,
+  sampledProfiles: PageVisualProfile[],
+  totalPages: number
+): LayoutAnalysis {
+  // Gate 1: Valid Unicode text layer ALWAYS stays Reflowable.
+  if (textQuality.status === "ok") {
+    return {
+      recommendedMode: "reflowable",
+      confidence: "high",
+      reason: "native_text",
+      illustratedPageRatio: 0,
+      avgColorfulRatio: 0,
+      avgAspectRatio: 0,
+      sampledPages: 0,
+      isSpreadLandscape: false,
+    };
+  }
+
+  // Gate 2: Never auto-switch from 1–2 pages (protects single colorful covers).
+  if (totalPages <= 2 || sampledProfiles.length === 0) {
+    return {
+      recommendedMode: "reflowable",
+      confidence: "low",
+      reason: "too_few_pages",
+      illustratedPageRatio: 0,
+      avgColorfulRatio: 0,
+      avgAspectRatio: 0,
+      sampledPages: sampledProfiles.length,
+      isSpreadLandscape: false,
+    };
+  }
+
+  let illustratedCount = 0;
+  let landscapeCount = 0;
+  let sumColorful = 0;
+  let sumAspect = 0;
+
+  for (const p of sampledProfiles) {
+    sumColorful += p.colorfulRatio;
+    sumAspect += p.aspectRatio;
+    if (p.aspectRatio >= 1.15) landscapeCount += 1;
+
+    const isColorIllustrated = p.colorfulRatio >= 0.05;
+    const isLandscapeSpread = p.aspectRatio >= 1.15 && p.nonWhiteRatio >= 0.12;
+    const isDenseArtwork = p.nonWhiteRatio >= 0.3 && p.darkRatio >= 0.14;
+
+    if (isColorIllustrated || isLandscapeSpread || isDenseArtwork) {
+      illustratedCount += 1;
+    }
+  }
+
+  const n = sampledProfiles.length;
+  const illustratedPageRatio = illustratedCount / n;
+  const avgColorfulRatio = sumColorful / n;
+  const avgAspectRatio = sumAspect / n;
+  const isSpreadLandscape = landscapeCount / n >= 0.6;
+  const minIllustrated = n >= 4 ? 3 : Math.ceil(n * 0.6);
+
+  // Gate 4: Majority rule (>= 60% of sampled interior pages must be illustrated).
+  if (illustratedPageRatio >= 0.6 && illustratedCount >= minIllustrated) {
+    const reason: LayoutAnalysis["reason"] =
+      avgColorfulRatio >= 0.05
+        ? "illustrated_color"
+        : isSpreadLandscape
+        ? "illustrated_spreads"
+        : "illustrated_artwork";
+    return {
+      recommendedMode: "fixed",
+      confidence: illustratedPageRatio >= 0.8 ? "high" : "medium",
+      reason,
+      illustratedPageRatio,
+      avgColorfulRatio,
+      avgAspectRatio,
+      sampledPages: n,
+      isSpreadLandscape,
+    };
+  }
+
+  return {
+    recommendedMode: "reflowable",
+    confidence: illustratedPageRatio <= 0.2 ? "high" : "medium",
+    reason: "scanned_text",
+    illustratedPageRatio,
+    avgColorfulRatio,
+    avgAspectRatio,
+    sampledPages: n,
+    isSpreadLandscape,
+  };
+}
+
+function buildFixedLayoutStylesCss(): string {
+  return `@charset "UTF-8";
+
+html, body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background-color: #ffffff;
+}
+
+.page-wrap {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.page-img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+  margin: 0;
+  padding: 0;
+}
+`;
+}
+
+function buildFixedLayoutPageXhtml(
+  pageNumber: number,
+  width: number,
+  height: number,
+  imageHref: string,
+  language: string,
+  altText: string
+): string {
+  const safeLang = escapeXml(language || "en");
+  const safeAlt = escapeXml(altText);
+  const safeSrc = escapeXml(imageHref);
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="${safeLang}" lang="${safeLang}">
+<head>
+  <meta charset="UTF-8"/>
+  <meta name="viewport" content="width=${Math.max(1, Math.round(width))}, height=${Math.max(1, Math.round(height))}"/>
+  <title>Page ${pageNumber}</title>
+  <link rel="stylesheet" type="text/css" href="styles.css"/>
+</head>
+<body>
+  <div class="page-wrap">
+    <img class="page-img" src="${safeSrc}" alt="${safeAlt}"/>
+  </div>
+</body>
+</html>
+`;
+}
+
+function buildFixedLayoutNavXhtml(
+  pages: FixedLayoutPage[],
+  language: string,
+  direction: TextDirection,
+  outline: ExtractedOutlineItem[],
+  hasSeparateCover: boolean
+): string {
+  const safeLang = escapeXml(language || "en");
+  const isRtl = direction === "rtl";
+  const dirAttr = isRtl ? ' dir="rtl"' : "";
+  const tocTitle = isRtl ? "فهرس المحتويات" : "Table of Contents";
+  const landmarksTitle = isRtl ? "المعالم" : "Landmarks";
+  const pagesTitle = isRtl ? "الصفحات" : "Pages";
+
+  const validOutline = outline.filter(
+    (item) => item.pageNumber >= 1 && item.pageNumber <= pages.length
+  );
+  const tocItems =
+    validOutline.length > 0
+      ? validOutline.map(
+          (item) =>
+            `      <li><a href="page-${String(item.pageNumber).padStart(3, "0")}.xhtml">${escapeXml(item.title)}</a></li>`
+        )
+      : [
+          `      <li><a href="page-001.xhtml">${escapeXml(isRtl ? "بداية الكتاب" : "Start of Book")}</a></li>`,
+        ];
+
+  const pageListItems = pages.map(
+    (p) =>
+      `      <li><a href="page-${String(p.pageNumber).padStart(3, "0")}.xhtml">${p.pageNumber}</a></li>`
+  );
+
+  const coverLandmark = hasSeparateCover
+    ? `      <li><a epub:type="cover" href="cover.xhtml">${isRtl ? "الغلاف" : "Cover"}</a></li>\n`
+    : `      <li><a epub:type="cover" href="page-001.xhtml">${isRtl ? "الغلاف" : "Cover"}</a></li>\n`;
+
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="${safeLang}" lang="${safeLang}"${dirAttr}>
+<head>
+  <meta charset="UTF-8"/>
+  <title>${escapeXml(tocTitle)}</title>
+  <link rel="stylesheet" type="text/css" href="styles.css"/>
+</head>
+<body>
+  <nav epub:type="toc" id="toc">
+    <h1>${escapeXml(tocTitle)}</h1>
+    <ol>
+${tocItems.join("\n")}
+    </ol>
+  </nav>
+  <nav epub:type="landmarks" id="landmarks" hidden="hidden">
+    <h2>${escapeXml(landmarksTitle)}</h2>
+    <ol>
+${coverLandmark}      <li><a epub:type="bodymatter" href="page-001.xhtml">${isRtl ? "ابدأ القراءة" : "Start Reading"}</a></li>
+    </ol>
+  </nav>
+  <nav epub:type="page-list" id="page-list" hidden="hidden">
+    <h2>${escapeXml(pagesTitle)}</h2>
+    <ol>
+${pageListItems.join("\n")}
+    </ol>
+  </nav>
+</body>
+</html>
+`;
+}
+
+function buildFixedLayoutTocNcx(
+  pages: FixedLayoutPage[],
+  title: string,
+  author: string,
+  uid: string,
+  outline: ExtractedOutlineItem[]
+): string {
+  const validOutline = outline.filter(
+    (item) => item.pageNumber >= 1 && item.pageNumber <= pages.length
+  );
+  const entries =
+    validOutline.length > 0
+      ? validOutline.map((item, idx) => ({
+          id: `navPoint-${idx + 1}`,
+          order: idx + 1,
+          label: item.title,
+          src: `page-${String(item.pageNumber).padStart(3, "0")}.xhtml`,
+        }))
+      : [
+          {
+            id: "navPoint-1",
+            order: 1,
+            label: title || "Start of Book",
+            src: "page-001.xhtml",
+          },
+        ];
+
+  const navPoints = entries
+    .map(
+      (e) => `    <navPoint id="${escapeXml(e.id)}" playOrder="${e.order}">
+      <navLabel>
+        <text>${escapeXml(e.label)}</text>
+      </navLabel>
+      <content src="${escapeXml(e.src)}"/>
+    </navPoint>`
+    )
+    .join("\n");
+
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
+  <head>
+    <meta name="dtb:uid" content="${escapeXml(uid)}"/>
+    <meta name="dtb:depth" content="1"/>
+    <meta name="dtb:totalPageCount" content="${pages.length}"/>
+    <meta name="dtb:maxPageNumber" content="${pages.length}"/>
+  </head>
+  <docTitle>
+    <text>${escapeXml(title)}</text>
+  </docTitle>
+  <docAuthor>
+    <text>${escapeXml(author)}</text>
+  </docAuthor>
+  <navMap>
+${navPoints}
+  </navMap>
+</ncx>
+`;
+}
+
+/**
+ * Builds an Amazon Kindle & EPUB 3 Fixed-Layout (`rendition:layout=pre-paginated`)
+ * archive preserving every page's exact artwork, colors, and typography.
+ */
+export function buildFixedLayoutKindleEpubZip(
+  pages: FixedLayoutPage[],
+  metadata: BookMetadata,
+  options?: {
+    customCover?: CoverImage | null;
+    includeCover?: boolean;
+    outline?: ExtractedOutlineItem[];
+    direction?: TextDirection;
+    isSpreadLandscape?: boolean;
+  }
+): JSZip {
+  const zip = new JSZip();
+  const title = metadata.title.trim() || "Untitled Book";
+  const author = metadata.author.trim() || "Unknown Author";
+  const language = metadata.language.trim() || "en";
+  const direction: TextDirection =
+    isRtlLanguage(language) || options?.direction === "rtl" ? "rtl" : "ltr";
+  const uid = `urn:uuid:${generateBookUuid()}`;
+  const modified = formatDctermsModified();
+  const includeCover = options?.includeCover !== false;
+  const customCover =
+    includeCover && options?.customCover && options.customCover.bytes.byteLength > 0
+      ? options.customCover
+      : null;
+  const isSpreadLandscape = Boolean(options?.isSpreadLandscape);
+  const orientation = isSpreadLandscape ? "landscape" : "auto";
+  const spread = isSpreadLandscape ? "none" : "auto";
+  const refPage = pages[1] ?? pages[0];
+  const refW = Math.max(1, Math.round(refPage?.width ?? 1200));
+  const refH = Math.max(1, Math.round(refPage?.height ?? 1600));
+  const outline = options?.outline ?? [];
+
+  // MUST be first entry, stored uncompressed, exact 20 bytes.
+  zip.file("mimetype", "application/epub+zip", { compression: "STORE" });
+  zip.file("META-INF/container.xml", buildContainerXml());
+  zip.file("OEBPS/styles.css", buildFixedLayoutStylesCss());
+
+  const manifestItems: string[] = [
+    `    <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>`,
+    `    <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>`,
+    `    <item id="css" href="styles.css" media-type="text/css"/>`,
+  ];
+  const spineItems: string[] = [];
+
+  let coverMetaLine = "";
+  let coverGuideLine = "";
+
+  if (customCover) {
+    const ext = customCover.mimeType === "image/png" ? "png" : "jpg";
+    const coverImgFile = `cover.${ext}`;
+    zip.file(`OEBPS/images/${coverImgFile}`, customCover.bytes, {
+      compression: "STORE",
+    });
+    zip.file(
+      "OEBPS/cover.xhtml",
+      buildFixedLayoutPageXhtml(
+        0,
+        customCover.width || refW,
+        customCover.height || refH,
+        `images/${coverImgFile}`,
+        language,
+        title
+      )
+    );
+    manifestItems.push(
+      `    <item id="cover-image" href="images/${coverImgFile}" media-type="${customCover.mimeType}" properties="cover-image"/>`,
+      `    <item id="cover-page" href="cover.xhtml" media-type="application/xhtml+xml"/>`
+    );
+    spineItems.push(`    <itemref idref="cover-page" linear="no"/>`);
+    coverMetaLine = `    <meta name="cover" content="cover-image"/>\n`;
+    coverGuideLine = `    <reference type="cover" title="${escapeXml(direction === "rtl" ? "الغلاف" : "Cover")}" href="cover.xhtml"/>\n`;
+  } else if (includeCover && pages.length > 0) {
+    // Reuse Page 1 as the Kindle cover without duplicating it in the spine.
+    coverMetaLine = `    <meta name="cover" content="page-img-001"/>\n`;
+    coverGuideLine = `    <reference type="cover" title="${escapeXml(direction === "rtl" ? "الغلاف" : "Cover")}" href="page-001.xhtml"/>\n`;
+  }
+
+  for (let i = 0; i < pages.length; i += 1) {
+    const p = pages[i];
+    const num = String(i + 1).padStart(3, "0");
+    const imgFile = `page-${num}.jpg`;
+    const xhtmlFile = `page-${num}.xhtml`;
+    const imgId = `page-img-${num}`;
+    const pageId = `page-${num}`;
+
+    zip.file(`OEBPS/images/${imgFile}`, p.bytes, { compression: "STORE" });
+    zip.file(
+      `OEBPS/${xhtmlFile}`,
+      buildFixedLayoutPageXhtml(
+        p.pageNumber,
+        p.width,
+        p.height,
+        `images/${imgFile}`,
+        language,
+        `Page ${p.pageNumber}`
+      )
+    );
+
+    const coverProp =
+      !customCover && includeCover && i === 0 ? ' properties="cover-image"' : "";
+    manifestItems.push(
+      `    <item id="${imgId}" href="images/${imgFile}" media-type="image/jpeg"${coverProp}/>`,
+      `    <item id="${pageId}" href="${xhtmlFile}" media-type="application/xhtml+xml"/>`
+    );
+    spineItems.push(`    <itemref idref="${pageId}"/>`);
+  }
+
+  const subjectLine = metadata.subject?.trim()
+    ? `    <dc:subject>${escapeXml(metadata.subject.trim())}</dc:subject>\n`
+    : "";
+  const spineDirAttr =
+    direction === "rtl" ? ' page-progression-direction="rtl"' : "";
+
+  const opf = `<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/opf" version="3.0" unique-identifier="bookid" prefix="rendition: http://www.idpf.org/vocab/rendition/#">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="bookid">${escapeXml(uid)}</dc:identifier>
+    <dc:title>${escapeXml(title)}</dc:title>
+    <dc:creator id="creator">${escapeXml(author)}</dc:creator>
+    <dc:language>${escapeXml(language)}</dc:language>
+${subjectLine}    <meta property="dcterms:modified">${escapeXml(modified)}</meta>
+    <meta property="rendition:layout">pre-paginated</meta>
+    <meta property="rendition:orientation">${orientation}</meta>
+    <meta property="rendition:spread">${spread}</meta>
+    <meta name="fixed-layout" content="true"/>
+    <meta name="original-resolution" content="${refW}x${refH}"/>
+    <meta name="orientation-lock" content="none"/>
+${coverMetaLine}  </metadata>
+  <manifest>
+${manifestItems.join("\n")}
+  </manifest>
+  <spine toc="ncx"${spineDirAttr}>
+${spineItems.join("\n")}
+  </spine>
+  <guide>
+${coverGuideLine}    <reference type="text" title="${escapeXml(direction === "rtl" ? "بداية الكتاب" : "Start")}" href="page-001.xhtml"/>
+  </guide>
+</package>
+`;
+
+  zip.file(
+    "OEBPS/nav.xhtml",
+    buildFixedLayoutNavXhtml(
+      pages,
+      language,
+      direction,
+      outline,
+      customCover !== null
+    )
+  );
+  zip.file(
+    "OEBPS/toc.ncx",
+    buildFixedLayoutTocNcx(pages, title, author, uid, outline)
+  );
+  zip.file("OEBPS/content.opf", opf);
+
+  return zip;
+}
+
+/**
+ * Packages Fixed-Layout illustrated pages into a Kindle-ready EPUB 3 Blob.
+ */
+export async function buildFixedLayoutKindleEpubBlob(
+  pages: FixedLayoutPage[],
+  metadata: BookMetadata,
+  options?: {
+    customCover?: CoverImage | null;
+    includeCover?: boolean;
+    outline?: ExtractedOutlineItem[];
+    direction?: TextDirection;
+    isSpreadLandscape?: boolean;
+  }
+): Promise<Blob> {
+  const zip = buildFixedLayoutKindleEpubZip(pages, metadata, options);
+  return zip.generateAsync({
+    type: "blob",
+    mimeType: "application/epub+zip",
+    compression: "DEFLATE",
+    compressionOptions: { level: 6 },
+  });
+}
+
+/**
+ * Renders PDF pages as JPEG images for Fixed-Layout preview or Kindle export,
+ * releasing canvas memory after every single page.
+ */
+export async function renderFixedLayoutPages(
+  file: File,
+  options?: {
+    maxPages?: number;
+    maxDimension?: number;
+    jpegQuality?: number;
+    signal?: AbortSignal;
+    onProgress?: (progress: ExtractionProgress) => void;
+  }
+): Promise<FixedLayoutPage[]> {
+  const pdfjs = await import("pdfjs-dist");
+  pdfjs.GlobalWorkerOptions.workerSrc = "/pdf.worker.min.mjs";
+  const arrayBuffer = await file.arrayBuffer();
+  const loadingTask = pdfjs.getDocument({
+    data: new Uint8Array(arrayBuffer),
+    cMapUrl: "/cmaps/",
+    cMapPacked: true,
+    standardFontDataUrl: "/standard_fonts/",
+    wasmUrl: "/wasm/",
+    iccUrl: "/iccs/",
+    verbosity: pdfjs.VerbosityLevel.ERRORS,
+  });
+
+  const pdf = await loadingTask.promise;
+  const maxDimension = options?.maxDimension ?? 1600;
+  const jpegQuality = options?.jpegQuality ?? 0.84;
+  const limit = Math.min(
+    pdf.numPages,
+    options?.maxPages ? Math.max(1, options.maxPages) : pdf.numPages
+  );
+  const rendered: FixedLayoutPage[] = [];
+
+  try {
+    for (let pageNumber = 1; pageNumber <= limit; pageNumber += 1) {
+      if (options?.signal?.aborted) {
+        const err = new Error("Rendering cancelled.");
+        err.name = "AbortError";
+        throw err;
+      }
+
+      const page = await pdf.getPage(pageNumber);
+      const baseVp = page.getViewport({ scale: 1 });
+      const longest = Math.max(baseVp.width, baseVp.height, 1);
+      const scale = Math.min(2.5, maxDimension / longest);
+      const viewport = page.getViewport({ scale });
+
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.max(1, Math.round(viewport.width));
+      canvas.height = Math.max(1, Math.round(viewport.height));
+
+      try {
+        const ctx = canvas.getContext("2d");
+        if (ctx) {
+          ctx.fillStyle = "#ffffff";
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+        }
+
+        await page.render({
+          canvas,
+          viewport,
+          background: "#ffffff",
+        }).promise;
+
+        const dataUrl = canvas.toDataURL("image/jpeg", jpegQuality);
+        rendered.push({
+          pageNumber,
+          width: canvas.width,
+          height: canvas.height,
+          bytes: dataUrlToBytes(dataUrl),
+          dataUrl,
+          mimeType: "image/jpeg",
+        });
+      } finally {
+        canvas.width = 0;
+        canvas.height = 0;
+        page.cleanup();
+      }
+
+      options?.onProgress?.({
+        phase: "rendering",
+        currentPage: pageNumber,
+        totalPages: limit,
+        percent: Math.round((pageNumber / Math.max(1, limit)) * 100),
+      });
+    }
+  } finally {
+    await loadingTask.destroy();
+  }
+
+  return rendered;
+}
+
+/**
  * Packages a ProcessedBook into a Kindle-ready EPUB 3 Blob entirely in the browser.
  */
 export async function buildKindleEpubBlob(
@@ -5547,6 +6225,62 @@ export async function extractPdfDocument(
     }
 
     const textQuality = analyzeTextQuality(pages);
+
+    // 4-signal layout classification: only sample interior pages visually when
+    // there is no valid native text layer (fast ~0.3s check on <=320px canvases).
+    let layoutAnalysis: LayoutAnalysis;
+    if (textQuality.status === "ok") {
+      layoutAnalysis = classifyBookLayout(textQuality, [], totalPages);
+    } else {
+      const samplePageNumbers = pickLayoutSamplePages(totalPages);
+      const sampledProfiles: PageVisualProfile[] = [];
+      for (const pn of samplePageNumbers) {
+        let samplePage: Awaited<ReturnType<typeof pdf.getPage>> | null = null;
+        const canvas = document.createElement("canvas");
+        try {
+          samplePage = await pdf.getPage(pn);
+          const baseVp = samplePage.getViewport({ scale: 1 });
+          const longest = Math.max(baseVp.width, baseVp.height, 1);
+          const scale = Math.min(1, 320 / longest);
+          const vp = samplePage.getViewport({ scale });
+          canvas.width = Math.max(1, Math.round(vp.width));
+          canvas.height = Math.max(1, Math.round(vp.height));
+          const ctx = canvas.getContext("2d", { willReadFrequently: true });
+          if (ctx) {
+            ctx.fillStyle = "#ffffff";
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+          }
+          await samplePage.render({
+            canvas,
+            viewport: vp,
+            background: "#ffffff",
+          }).promise;
+          if (ctx) {
+            const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+            sampledProfiles.push(
+              analyzePageVisualProfile(
+                imgData.data,
+                canvas.width,
+                canvas.height,
+                pn
+              )
+            );
+          }
+        } catch {
+          // Ignore individual sample errors and classify using remaining pages.
+        } finally {
+          canvas.width = 0;
+          canvas.height = 0;
+          samplePage?.cleanup();
+        }
+      }
+      layoutAnalysis = classifyBookLayout(
+        textQuality,
+        sampledProfiles,
+        totalPages
+      );
+    }
+
     const { language: suggestedLanguage, direction } =
       detectLanguageAndDirection(pages, {
         title: suggestedTitle,
@@ -5572,6 +6306,7 @@ export async function extractPdfDocument(
       direction,
       textQuality,
       extractedCover,
+      layoutAnalysis,
       ...(outline.length > 0 ? { outline } : {}),
       ...(metadataSubject ? { metadataSubject } : {}),
     };

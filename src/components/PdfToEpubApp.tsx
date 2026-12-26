@@ -26,15 +26,19 @@ import { getUiStrings } from "@/lib/i18n";
 import {
   analyzeTextQuality,
   buildBatchEpubsZip,
+  buildFixedLayoutKindleEpubBlob,
   buildKindleEpubBlob,
   extractPdfDocument,
   extractPdfWithOcr,
   processPdfToChapters,
   readCustomCoverImage,
+  renderFixedLayoutPages,
   sanitizeDownloadFilename,
+  type BookLayoutMode,
   type ConversionOptions,
   type CoverImage,
   type ExtractedPage,
+  type FixedLayoutPage,
 } from "@/lib/pdfToKindleEpub";
 import { BatchQueue, type BookJob } from "./BatchQueue";
 import { ChapterPreview } from "./ChapterPreview";
@@ -152,7 +156,42 @@ export function PdfToEpubApp() {
             );
           });
 
-          if (data.textQuality.status !== "ok") {
+          if (data.layoutAnalysis?.recommendedMode === "fixed") {
+            let previewPages: FixedLayoutPage[] = [];
+            try {
+              previewPages = await renderFixedLayoutPages(nextJob.file, {
+                maxPages: 6,
+                maxDimension: 640,
+                jpegQuality: 0.78,
+              });
+            } catch {
+              previewPages = [];
+            }
+            setJobs((prev) =>
+              prev.map((j) =>
+                j.id === jobId
+                  ? {
+                      ...j,
+                      status: "ready",
+                      extractedData: data,
+                      title: data.suggestedTitle,
+                      author: data.suggestedAuthor,
+                      language: data.suggestedLanguage,
+                      usedOcr: false,
+                      ocrNotice: null,
+                      layoutMode: "fixed",
+                      fixedPreviewPages: previewPages,
+                      progress: {
+                        phase: "done",
+                        currentPage: data.pageCount,
+                        totalPages: data.pageCount,
+                        percent: 100,
+                      },
+                    }
+                  : j
+              )
+            );
+          } else if (data.textQuality.status !== "ok") {
             const langs = resolveAutoOcrLanguages(
               data.direction,
               data.suggestedLanguage
@@ -429,7 +468,8 @@ export function PdfToEpubApp() {
         (j) =>
           j.status === "ready" &&
           j.extractedData &&
-          j.extractedData.textQuality.readableChars > 0
+          (j.layoutMode === "fixed" ||
+            j.extractedData.textQuality.readableChars > 0)
       ),
     [jobs]
   );
@@ -439,10 +479,55 @@ export function PdfToEpubApp() {
       jobs.filter(
         (j) =>
           j.status === "ready" &&
+          j.layoutMode !== "fixed" &&
           j.extractedData &&
           j.extractedData.textQuality.readableChars === 0
       ).length,
     [jobs]
+  );
+
+  const handleSwitchLayoutMode = useCallback(
+    async (jobId: string, mode: BookLayoutMode) => {
+      const target = jobs.find((j) => j.id === jobId);
+      if (!target) return;
+
+      if (mode === "fixed") {
+        if (ocrJobId === jobId) {
+          ocrAbortRef.current?.abort();
+        }
+        setExportError(null);
+        setJobs((prev) =>
+          prev.map((j) =>
+            j.id === jobId
+              ? { ...j, layoutMode: "fixed", ocrNotice: null }
+              : j
+          )
+        );
+        if (!target.fixedPreviewPages || target.fixedPreviewPages.length === 0) {
+          try {
+            const previewPages = await renderFixedLayoutPages(target.file, {
+              maxPages: 6,
+              maxDimension: 640,
+              jpegQuality: 0.78,
+            });
+            setJobs((prev) =>
+              prev.map((j) =>
+                j.id === jobId ? { ...j, fixedPreviewPages: previewPages } : j
+              )
+            );
+          } catch {
+            // Preview failure does not block export.
+          }
+        }
+      } else {
+        setJobs((prev) =>
+          prev.map((j) =>
+            j.id === jobId ? { ...j, layoutMode: "reflowable" } : j
+          )
+        );
+      }
+    },
+    [jobs, ocrJobId]
   );
 
   const handleUpdateJobField = (
@@ -669,11 +754,12 @@ export function PdfToEpubApp() {
 
   const handleDownloadJob = async (jobId: string) => {
     const job = jobs.find((j) => j.id === jobId);
+    const isFixed = job?.layoutMode === "fixed";
     if (
       !job ||
       job.status !== "ready" ||
       !job.extractedData ||
-      job.extractedData.textQuality.readableChars === 0 ||
+      (!isFixed && job.extractedData.textQuality.readableChars === 0) ||
       isBuildingSingle
     ) {
       return;
@@ -682,20 +768,51 @@ export function PdfToEpubApp() {
     setExportError(null);
     setIsBuildingSingle(true);
     try {
-      const book = processPdfToChapters(job.extractedData, options, job.title);
-      const cover = options.includeCover
-        ? customCovers[job.id] ?? job.extractedData.extractedCover ?? null
-        : null;
-      const blob = await buildKindleEpubBlob(
-        book,
-        {
-          title: job.title.trim() || "Untitled Book",
-          author: job.author.trim() || "Unknown Author",
-          language: job.language,
-          subject: job.extractedData.metadataSubject,
-        },
-        cover
-      );
+      const customCover = options.includeCover ? customCovers[job.id] ?? null : null;
+      let blob: Blob;
+      if (isFixed) {
+        const fixedPages = await renderFixedLayoutPages(job.file, {
+          maxDimension: 1600,
+          jpegQuality: 0.84,
+          onProgress: (progress) => {
+            setJobs((prev) =>
+              prev.map((j) => (j.id === jobId ? { ...j, progress } : j))
+            );
+          },
+        });
+        blob = await buildFixedLayoutKindleEpubBlob(
+          fixedPages,
+          {
+            title: job.title.trim() || "Untitled Book",
+            author: job.author.trim() || "Unknown Author",
+            language: job.language,
+            subject: job.extractedData.metadataSubject,
+          },
+          {
+            customCover,
+            includeCover: options.includeCover,
+            outline: job.extractedData.outline,
+            direction: job.extractedData.direction,
+            isSpreadLandscape:
+              job.extractedData.layoutAnalysis?.isSpreadLandscape,
+          }
+        );
+      } else {
+        const book = processPdfToChapters(job.extractedData, options, job.title);
+        const cover = options.includeCover
+          ? customCovers[job.id] ?? job.extractedData.extractedCover ?? null
+          : null;
+        blob = await buildKindleEpubBlob(
+          book,
+          {
+            title: job.title.trim() || "Untitled Book",
+            author: job.author.trim() || "Unknown Author",
+            language: job.language,
+            subject: job.extractedData.metadataSubject,
+          },
+          cover
+        );
+      }
       triggerBlobDownload(blob, sanitizeDownloadFilename(job.title));
       setConversionComplete(true);
     } catch (err) {
@@ -723,19 +840,48 @@ export function PdfToEpubApp() {
         const job = readyValidJobs[i];
         if (!job.extractedData) continue;
         setBatchProgress({ current: i + 1, total: readyValidJobs.length });
-        const book = processPdfToChapters(job.extractedData, options, job.title);
-        const cover = options.includeCover
-          ? customCovers[job.id] ?? job.extractedData.extractedCover ?? null
-          : null;
-        const epubBlob = await buildKindleEpubBlob(
-          book,
-          {
-            title: job.title.trim() || "Untitled Book",
-            author: job.author.trim() || "Unknown Author",
-            language: job.language,
-          },
-          cover
-        );
+        const isFixed = job.layoutMode === "fixed";
+        let epubBlob: Blob;
+        if (isFixed) {
+          const fixedPages = await renderFixedLayoutPages(job.file, {
+            maxDimension: 1600,
+            jpegQuality: 0.84,
+          });
+          epubBlob = await buildFixedLayoutKindleEpubBlob(
+            fixedPages,
+            {
+              title: job.title.trim() || "Untitled Book",
+              author: job.author.trim() || "Unknown Author",
+              language: job.language,
+              subject: job.extractedData.metadataSubject,
+            },
+            {
+              customCover: options.includeCover
+                ? customCovers[job.id] ?? null
+                : null,
+              includeCover: options.includeCover,
+              outline: job.extractedData.outline,
+              direction: job.extractedData.direction,
+              isSpreadLandscape:
+                job.extractedData.layoutAnalysis?.isSpreadLandscape,
+            }
+          );
+        } else {
+          const book = processPdfToChapters(job.extractedData, options, job.title);
+          const cover = options.includeCover
+            ? customCovers[job.id] ?? job.extractedData.extractedCover ?? null
+            : null;
+          epubBlob = await buildKindleEpubBlob(
+            book,
+            {
+              title: job.title.trim() || "Untitled Book",
+              author: job.author.trim() || "Unknown Author",
+              language: job.language,
+              subject: job.extractedData.metadataSubject,
+            },
+            cover
+          );
+        }
         builtItems.push({
           fileName: sanitizeDownloadFilename(job.title),
           epubBlob,
@@ -758,14 +904,21 @@ export function PdfToEpubApp() {
     setOptions((prev) => ({ ...prev, [key]: value }));
   };
 
+  const selectedLayoutMode: BookLayoutMode =
+    selectedJob?.layoutMode ?? "reflowable";
+  const selectedIsFixed = selectedLayoutMode === "fixed";
+  const selectedRecommendedMode: BookLayoutMode =
+    selectedJob?.extractedData?.layoutAnalysis?.recommendedMode ?? "reflowable";
   const selectedIsProcessing =
     selectedJob?.status === "processing" || selectedJob?.status === "queued";
   const selectedHasQualityWarning = Boolean(
-    selectedJob?.extractedData &&
+    !selectedIsFixed &&
+      selectedJob?.extractedData &&
       selectedJob.extractedData.textQuality.status !== "ok"
   );
   const selectedHasNoText = Boolean(
-    selectedJob?.extractedData &&
+    !selectedIsFixed &&
+      selectedJob?.extractedData &&
       selectedJob.extractedData.textQuality.readableChars === 0 &&
       (processedSelectedBook?.stats.totalWords ?? 0) === 0
   );
@@ -1040,79 +1193,172 @@ export function PdfToEpubApp() {
                         </span>
                       </div>
 
-                      <div className="space-y-2.5">
-                        <ToggleSwitch
-                          id="toggle-headers"
-                          label={strings.toggleHeadersTitle}
-                          description={strings.toggleHeadersDesc}
-                          checked={options.stripHeadersFooters}
-                          onChange={(val) =>
-                            updateOption("stripHeadersFooters", val)
-                          }
-                          badge={
-                            options.stripHeadersFooters &&
-                            processedSelectedBook.stats.strippedLinesCount > 0
-                              ? strings.removedBadge(
-                                  processedSelectedBook.stats.strippedLinesCount
-                                )
-                              : undefined
-                          }
-                        />
+                      <div className="mb-4 space-y-2">
+                        <p className="text-[11px] font-medium text-[#57534E] dark:text-[#A8A29E]">
+                          {strings.layoutModeLabel}
+                        </p>
+                        <div className="grid grid-cols-2 gap-2">
+                          <button
+                            id="mode-reflowable"
+                            type="button"
+                            onClick={() =>
+                              void handleSwitchLayoutMode(
+                                selectedJob.id,
+                                "reflowable"
+                              )
+                            }
+                            aria-pressed={!selectedIsFixed}
+                            className={`cursor-pointer rounded-xl border p-2.5 text-start transition-colors ${
+                              !selectedIsFixed
+                                ? "border-[#9A3412] bg-[#FBF1EA] dark:border-[#EA580C] dark:bg-[#261B15]"
+                                : "border-[#E5DDD0] bg-[#FAF7F2]/60 hover:border-[#CFC3AF] dark:border-[#332E29] dark:bg-[#181512] dark:hover:border-[#4A433B]"
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-1">
+                              <span className="text-xs font-semibold text-[#1C1917] dark:text-[#F5F0E8]">
+                                {strings.layoutReflowableTitle}
+                              </span>
+                              {selectedRecommendedMode === "reflowable" && (
+                                <span className="rounded-full bg-[#9A3412]/10 px-1.5 py-0.5 text-[9px] font-semibold text-[#9A3412] dark:bg-[#EA580C]/20 dark:text-[#FDBA74]">
+                                  {strings.layoutAutoDetectedBadge}
+                                </span>
+                              )}
+                            </div>
+                            <p className="mt-0.5 text-[10px] leading-snug text-[#57534E] dark:text-[#A8A29E]">
+                              {strings.layoutReflowableDesc}
+                            </p>
+                          </button>
 
-                        <ToggleSwitch
-                          id="toggle-reflow"
-                          label={strings.toggleReflowTitle}
-                          description={strings.toggleReflowDesc}
-                          checked={options.smartReflow}
-                          onChange={(val) => updateOption("smartReflow", val)}
-                          badge={
-                            options.smartReflow
-                              ? strings.paragraphsBadge(
-                                  processedSelectedBook.stats.paragraphCount
-                                )
-                              : undefined
-                          }
-                        />
-
-                        <ToggleSwitch
-                          id="toggle-chapters"
-                          label={strings.toggleChaptersTitle}
-                          description={strings.toggleChaptersDesc}
-                          checked={options.autoChapters}
-                          onChange={(val) => updateOption("autoChapters", val)}
-                          badge={
-                            options.autoChapters
-                              ? strings.chapterBadge(
-                                  processedSelectedBook.stats.chapterCount
-                                )
-                              : undefined
-                          }
-                        />
-
-                        <ToggleSwitch
-                          id="toggle-cover"
-                          label={strings.toggleCoverTitle}
-                          description={strings.toggleCoverDesc}
-                          checked={options.includeCover}
-                          onChange={(val) => updateOption("includeCover", val)}
-                        />
-
-                        <ToggleSwitch
-                          id="toggle-images"
-                          label={strings.toggleImagesTitle}
-                          description={strings.toggleImagesDesc}
-                          checked={options.includeImages !== false}
-                          onChange={(val) => updateOption("includeImages", val)}
-                          badge={
-                            options.includeImages !== false &&
-                            processedSelectedBook.stats.imageCount > 0
-                              ? strings.imagesBadge(
-                                  processedSelectedBook.stats.imageCount
-                                )
-                              : undefined
-                          }
-                        />
+                          <button
+                            id="mode-fixed"
+                            type="button"
+                            onClick={() =>
+                              void handleSwitchLayoutMode(
+                                selectedJob.id,
+                                "fixed"
+                              )
+                            }
+                            aria-pressed={selectedIsFixed}
+                            className={`cursor-pointer rounded-xl border p-2.5 text-start transition-colors ${
+                              selectedIsFixed
+                                ? "border-[#9A3412] bg-[#FBF1EA] dark:border-[#EA580C] dark:bg-[#261B15]"
+                                : "border-[#E5DDD0] bg-[#FAF7F2]/60 hover:border-[#CFC3AF] dark:border-[#332E29] dark:bg-[#181512] dark:hover:border-[#4A433B]"
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-1">
+                              <span className="text-xs font-semibold text-[#1C1917] dark:text-[#F5F0E8]">
+                                {strings.layoutFixedTitle}
+                              </span>
+                              {selectedRecommendedMode === "fixed" && (
+                                <span className="rounded-full bg-[#9A3412]/10 px-1.5 py-0.5 text-[9px] font-semibold text-[#9A3412] dark:bg-[#EA580C]/20 dark:text-[#FDBA74]">
+                                  {strings.layoutAutoDetectedBadge}
+                                </span>
+                              )}
+                            </div>
+                            <p className="mt-0.5 text-[10px] leading-snug text-[#57534E] dark:text-[#A8A29E]">
+                              {strings.layoutFixedDesc}
+                            </p>
+                          </button>
+                        </div>
                       </div>
+
+                      {selectedIsFixed ? (
+                        <div className="space-y-2.5">
+                          <p className="rounded-xl border border-[#E5DDD0] bg-[#FAF7F2] px-3 py-2.5 text-xs leading-relaxed text-[#57534E] dark:border-[#332E29] dark:bg-[#181512] dark:text-[#D6CEC2]">
+                            {strings.fixedLayoutInfoNote}
+                          </p>
+                          <ToggleSwitch
+                            id="toggle-cover"
+                            label={strings.toggleCoverTitle}
+                            description={strings.toggleCoverDesc}
+                            checked={options.includeCover}
+                            onChange={(val) =>
+                              updateOption("includeCover", val)
+                            }
+                          />
+                        </div>
+                      ) : (
+                        <div className="space-y-2.5">
+                          <ToggleSwitch
+                            id="toggle-headers"
+                            label={strings.toggleHeadersTitle}
+                            description={strings.toggleHeadersDesc}
+                            checked={options.stripHeadersFooters}
+                            onChange={(val) =>
+                              updateOption("stripHeadersFooters", val)
+                            }
+                            badge={
+                              options.stripHeadersFooters &&
+                              processedSelectedBook.stats.strippedLinesCount > 0
+                                ? strings.removedBadge(
+                                    processedSelectedBook.stats
+                                      .strippedLinesCount
+                                  )
+                                : undefined
+                            }
+                          />
+
+                          <ToggleSwitch
+                            id="toggle-reflow"
+                            label={strings.toggleReflowTitle}
+                            description={strings.toggleReflowDesc}
+                            checked={options.smartReflow}
+                            onChange={(val) => updateOption("smartReflow", val)}
+                            badge={
+                              options.smartReflow
+                                ? strings.paragraphsBadge(
+                                    processedSelectedBook.stats.paragraphCount
+                                  )
+                                : undefined
+                            }
+                          />
+
+                          <ToggleSwitch
+                            id="toggle-chapters"
+                            label={strings.toggleChaptersTitle}
+                            description={strings.toggleChaptersDesc}
+                            checked={options.autoChapters}
+                            onChange={(val) =>
+                              updateOption("autoChapters", val)
+                            }
+                            badge={
+                              options.autoChapters
+                                ? strings.chapterBadge(
+                                    processedSelectedBook.stats.chapterCount
+                                  )
+                                : undefined
+                            }
+                          />
+
+                          <ToggleSwitch
+                            id="toggle-cover"
+                            label={strings.toggleCoverTitle}
+                            description={strings.toggleCoverDesc}
+                            checked={options.includeCover}
+                            onChange={(val) =>
+                              updateOption("includeCover", val)
+                            }
+                          />
+
+                          <ToggleSwitch
+                            id="toggle-images"
+                            label={strings.toggleImagesTitle}
+                            description={strings.toggleImagesDesc}
+                            checked={options.includeImages !== false}
+                            onChange={(val) =>
+                              updateOption("includeImages", val)
+                            }
+                            badge={
+                              options.includeImages !== false &&
+                              processedSelectedBook.stats.imageCount > 0
+                                ? strings.imagesBadge(
+                                    processedSelectedBook.stats.imageCount
+                                  )
+                                : undefined
+                            }
+                          />
+                        </div>
+                      )}
                     </section>
 
                     {/* Download actions + Send to Kindle handoff */}
@@ -1266,6 +1512,9 @@ export function PdfToEpubApp() {
                       isOcrRunning={ocrJobId === selectedJob.id}
                       usedOcr={Boolean(selectedJob.usedOcr)}
                       ocrNotice={selectedJob.ocrNotice ?? null}
+                      layoutMode={selectedLayoutMode}
+                      fixedPreviewPages={selectedJob.fixedPreviewPages ?? []}
+                      totalPageCount={selectedJob.extractedData.pageCount}
                     />
                   </div>
                 </div>

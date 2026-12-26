@@ -14,8 +14,10 @@ import {
 import { MAX_BATCH_PDFS } from "@/lib/config";
 import {
   formatFileSize,
+  type BookLayoutMode,
   type ExtractedPdfData,
   type ExtractionProgress,
+  type FixedLayoutPage,
 } from "@/lib/pdfToKindleEpub";
 import type { UiStrings } from "@/lib/i18n";
 
@@ -32,6 +34,8 @@ export interface BookJob {
   error: string | null;
   usedOcr?: boolean;
   ocrNotice?: string | null;
+  layoutMode?: BookLayoutMode;
+  fixedPreviewPages?: FixedLayoutPage[];
 }
 
 interface BatchQueueProps {
@@ -127,6 +131,17 @@ export function BatchQueue({
                   </>
                 )}
                 {singleJob.status === "ready" &&
+                  singleJob.layoutMode === "fixed" && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-300">
+                        <CheckCircle2 className="h-3.5 w-3.5" />
+                        {strings.pictureBookBadge}
+                      </span>
+                    </>
+                  )}
+                {singleJob.status === "ready" &&
+                  singleJob.layoutMode !== "fixed" &&
                   singleJob.extractedData?.textQuality.status === "ok" && (
                     <>
                       <span aria-hidden="true">·</span>
@@ -139,6 +154,7 @@ export function BatchQueue({
                     </>
                   )}
                 {singleJob.status === "ready" &&
+                  singleJob.layoutMode !== "fixed" &&
                   singleJob.extractedData?.textQuality.status !== "ok" && (
                     <>
                       <span aria-hidden="true">·</span>
@@ -214,6 +230,11 @@ export function BatchQueue({
                 ? strings.statusLoading
                 : singleJob.progress.phase === "cover"
                 ? strings.statusCover
+                : singleJob.progress.phase === "rendering"
+                ? strings.statusRenderingPages(
+                    singleJob.progress.currentPage,
+                    singleJob.progress.totalPages
+                  )
                 : singleJob.progress.phase === "ocr"
                 ? strings.statusOcrDetailed(
                     singleJob.progress.currentPage,
@@ -275,12 +296,14 @@ export function BatchQueue({
         <ul className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
           {jobs.map((job) => {
             const isSelected = job.id === selectedJobId;
+            const isFixed = job.layoutMode === "fixed";
             const isUnreadable =
               job.status === "ready" &&
+              !isFixed &&
               job.extractedData?.textQuality.status !== "ok";
             const canDownload =
               job.status === "ready" &&
-              (job.extractedData?.textQuality.readableChars ?? 0) > 0;
+              (isFixed || (job.extractedData?.textQuality.readableChars ?? 0) > 0);
 
             return (
               <li

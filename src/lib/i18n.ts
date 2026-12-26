@@ -115,6 +115,18 @@ export interface UiStrings {
   antiHallucinationNote: string;
   runOcrButton: string;
   runningOcrButton: string;
+  layoutModeLabel: string;
+  layoutReflowableTitle: string;
+  layoutReflowableDesc: string;
+  layoutFixedTitle: string;
+  layoutFixedDesc: string;
+  layoutAutoDetectedBadge: string;
+  fixedLayoutInfoNote: string;
+  fixedPreviewHeading: string;
+  fixedPreviewFooterTag: string;
+  fixedPreviewMoreNote: (shown: number, total: number) => string;
+  statusRenderingPages: (current: number, total: number) => string;
+  pictureBookBadge: string;
   footerText: string;
 }
 
@@ -267,6 +279,20 @@ const EN_STRINGS: UiStrings = {
     "Tip: Re-export the source document as a standard Unicode PDF or run High-DPI OCR locally below (2.5× grayscale + adaptive binarization).",
   runOcrButton: "Run Fast Parallel OCR (2.5×)",
   runningOcrButton: "Running OCR…",
+  layoutModeLabel: "Kindle Book Format",
+  layoutReflowableTitle: "Reflowable",
+  layoutReflowableDesc: "Text, novels & Arabic — font resize & dark mode",
+  layoutFixedTitle: "Picture Book",
+  layoutFixedDesc: "Kids books, comics & full-page art (Fixed-Layout)",
+  layoutAutoDetectedBadge: "Auto",
+  fixedLayoutInfoNote:
+    "Fixed-Layout EPUB 3 keeps every page's original artwork, colors, and typography intact for Kindle.",
+  fixedPreviewHeading: "Picture Book Preview",
+  fixedPreviewFooterTag: "Fixed-Layout EPUB 3 preview",
+  fixedPreviewMoreNote: (shown, total) =>
+    `Showing first ${shown} of ${total} pages — all ${total} illustrated pages are included in the EPUB.`,
+  statusRenderingPages: (c, t) => `Rendering page ${c} of ${t}…`,
+  pictureBookBadge: "Picture Book",
   footerText:
     "Built strictly for .pdf (and PDF-only .zip) to .epub 3 conversion · Processed locally with PDF.js & JSZip",
 };
@@ -420,6 +446,20 @@ const AR_STRINGS: UiStrings = {
     "نصيحة: أعد تصدير المستند بترميز Unicode قياسي أو شغّل التعرف الضوئي عالي الدقة (2.5×) محلياً أدناه.",
   runOcrButton: "تشغيل OCR السريع المتوازي (2.5×)",
   runningOcrButton: "جارٍ تشغيل OCR…",
+  layoutModeLabel: "نوع كتاب كيندل",
+  layoutReflowableTitle: "نصي (Reflowable)",
+  layoutReflowableDesc: "روايات وكتب نصية — تكبير الخط والوضع الليلي",
+  layoutFixedTitle: "كتاب مصوّر (أطفال / كوميكس)",
+  layoutFixedDesc: "كتب أطفال، كوميكس ورسومات كاملة بالألوان",
+  layoutAutoDetectedBadge: "تلقائي",
+  fixedLayoutInfoNote:
+    "وضع الكتاب المصوّر (Fixed-Layout EPUB 3) يحفظ كل صفحة بألوانها ورسوماتها وتنسيقها الأصلي لكيندل.",
+  fixedPreviewHeading: "معاينة الكتاب المصوّر",
+  fixedPreviewFooterTag: "معاينة كتاب مصوّر (Fixed-Layout EPUB 3)",
+  fixedPreviewMoreNote: (shown, total) =>
+    `عرض أول ${shown} من أصل ${total} صفحة — كل الصفحات المصوّرة مضمّنة داخل ملف EPUB.`,
+  statusRenderingPages: (c, t) => `جارٍ تجهيز الصفحة ${c} من ${t}…`,
+  pictureBookBadge: "كتاب مصوّر",
   footerText:
     "مخصص حصرياً لتحويل ‎.pdf‎ (وأرشيف ‎.zip‎ يحتوي على PDF فقط) إلى ‎.epub 3‎ · معالجة محلية عبر PDF.js وJSZip",
 };
