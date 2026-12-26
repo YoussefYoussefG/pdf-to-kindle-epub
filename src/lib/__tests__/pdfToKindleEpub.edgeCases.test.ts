@@ -671,7 +671,7 @@ describe("PDF-to-Kindle text-fidelity edge cases", () => {
     const ch2 = await zip.file("OEBPS/chapter-002.xhtml")!.async("string");
     const nav = await zip.file("OEBPS/nav.xhtml")!.async("string");
 
-    expect(ch1).toContain('<hr class="scene-break"/>');
+    expect(ch1).toContain('<hr class="scene-break" aria-hidden="true"/>');
     expect(ch1).toContain('<a href="https://example.com">https://example.com</a>');
     expect(ch1).toContain('epub:type="noteref"');
     expect(ch1).toContain('epub:type="footnote"');
@@ -804,5 +804,71 @@ describe("PDF-to-Kindle text-fidelity edge cases", () => {
     expect(fxNav).toContain('epub:type="page-list"');
     expect(fxNav).toContain('href="page-001.xhtml"');
     expect(fxNav).toContain('href="page-002.xhtml"');
+  });
+
+  it("20. emits EPUB Accessibility 1.1 & TTS metadata, ARIA roles, decorative hr, and lang='en' on Latin runs in RTL", async () => {
+    // 1. Arabic RTL inline Latin gets lang="en", pure numbers stay lang-less
+    const rtlRendered = renderSpansToXhtml(
+      [{ text: "اقرأ Jacques Lacan عام 1953 في باريس." }],
+      true
+    );
+    expect(rtlRendered).toContain('<bdi dir="ltr" lang="en">Jacques Lacan</bdi>');
+    expect(rtlRendered).toContain('<bdi dir="ltr">1953</bdi>');
+    expect(rtlRendered).not.toContain('<bdi dir="ltr" lang="en">1953</bdi>');
+
+    // 2. Reflowable EPUB OPF, chapter XHTML & nav.xhtml
+    const pages: ExtractedPage[] = [
+      {
+        pageNumber: 1,
+        width: 612,
+        height: 792,
+        items: [
+          makeItem({ str: "Chapter One", x: 72, y: 720, width: 160, fontSize: 18, isBold: true }),
+          makeItem({ str: "Opening accessible paragraph for Kindle TTS.", x: 72, y: 680, width: 320 }),
+          makeItem({ str: "* * *", x: 260, y: 640, width: 60 }),
+          makeItem({ str: "Paragraph after scene break.", x: 72, y: 600, width: 220 }),
+        ],
+      },
+    ];
+    const book = processPdfToChapters(makeExtracted(pages), DEFAULT_OPTS);
+    const zip = buildKindleEpubZip(
+      book,
+      { title: "TTS Book", author: "Author", language: "en" },
+      null
+    );
+    const opf = await zip.file("OEBPS/content.opf")!.async("string");
+    const ch1 = await zip.file("OEBPS/chapter-001.xhtml")!.async("string");
+    const nav = await zip.file("OEBPS/nav.xhtml")!.async("string");
+
+    expect(opf).toContain('<meta property="schema:accessMode">textual</meta>');
+    expect(opf).toContain('<meta property="schema:accessModeSufficient">textual</meta>');
+    expect(opf).toContain('<meta property="schema:accessibilityFeature">structuralNavigation</meta>');
+    expect(opf).toContain('<meta property="schema:accessibilityFeature">tableOfContents</meta>');
+    expect(opf).toContain('<meta property="schema:accessibilityFeature">readingOrder</meta>');
+    expect(opf).toContain('<meta property="schema:accessibilityFeature">displayTransformability</meta>');
+    expect(opf).toContain('<meta property="schema:accessibilityFeature">pageNavigation</meta>');
+    expect(opf).toContain('<meta property="schema:accessibilityHazard">noFlashingHazard</meta>');
+    expect(opf).toContain('<meta property="schema:accessibilityHazard">noSoundHazard</meta>');
+    expect(opf).toContain('<meta property="schema:accessibilityHazard">noMotionSimulationHazard</meta>');
+    expect(opf).toContain('<meta property="schema:accessibilitySummary">');
+
+    expect(ch1).toContain('<section epub:type="chapter" role="doc-chapter">');
+    expect(ch1).toContain('<hr class="scene-break" aria-hidden="true"/>');
+    expect(nav).toContain('role="doc-toc"');
+    expect(nav).toContain('role="doc-pagelist"');
+
+    // 3. Fixed-Layout EPUB declares visual accessMode/accessModeSufficient (NOT textual)
+    const fakeBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
+    const fxZip = buildFixedLayoutKindleEpubZip(
+      [{ pageNumber: 1, width: 1200, height: 1600, bytes: fakeBytes, dataUrl: "data:image/jpeg;base64,AAAA", mimeType: "image/jpeg" }],
+      { title: "Picture Book", author: "Artist", language: "en" }
+    );
+    const fxOpf = await fxZip.file("OEBPS/content.opf")!.async("string");
+    const fxNav = await fxZip.file("OEBPS/nav.xhtml")!.async("string");
+    expect(fxOpf).toContain('<meta property="schema:accessMode">visual</meta>');
+    expect(fxOpf).toContain('<meta property="schema:accessModeSufficient">visual</meta>');
+    expect(fxOpf).not.toContain('<meta property="schema:accessMode">textual</meta>');
+    expect(fxNav).toContain('role="doc-toc"');
+    expect(fxNav).toContain('role="doc-pagelist"');
   });
 });

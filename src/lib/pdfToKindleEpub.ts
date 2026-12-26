@@ -588,7 +588,8 @@ export function renderSpansToXhtml(
                 const safeUrl = escapeXml(seg.text);
                 return `<a href="${safeUrl}"><bdi dir="ltr">${safeUrl}</bdi></a>`;
               }
-              return `<bdi dir="ltr">${escapeXml(seg.text)}</bdi>`;
+              const langAttr = /[A-Za-z]/.test(seg.text) ? ' lang="en"' : "";
+              return `<bdi dir="ltr"${langAttr}>${escapeXml(seg.text)}</bdi>`;
             }
             return escapeXml(seg.text);
           })
@@ -3539,7 +3540,7 @@ function renderBlockToXhtml(
     return `  <span epub:type="pagebreak" role="doc-pagebreak" id="page-${block.pageNumber}" aria-label="${block.pageNumber}"/>`;
   }
   if (block.type === "hr") {
-    return `  <hr class="scene-break"/>`;
+    return `  <hr class="scene-break" aria-hidden="true"/>`;
   }
   if (block.type === "image") {
     const href = imageHrefMap.get(block.image.id);
@@ -3594,7 +3595,7 @@ function buildChapterXhtml(
 
   const footnotesSection =
     footnotes.length > 0
-      ? `\n  <section epub:type="footnotes" class="footnotes">\n${footnotes
+      ? `\n  <section epub:type="footnotes" role="doc-endnotes" class="footnotes" aria-label="${isRtl ? "الهوامش" : "Footnotes"}">\n${footnotes
           .map(
             (fn) =>
               `    <aside epub:type="footnote" role="doc-footnote" class="footnote" id="${escapeXml(fn.id)}">\n      <p><a href="#fnref-${escapeXml(fn.id)}">${escapeXml(fn.marker)}.</a> ${renderSpansToXhtml(fn.spans, isRtl)}</p>\n    </aside>`
@@ -3611,7 +3612,9 @@ function buildChapterXhtml(
   <link rel="stylesheet" type="text/css" href="styles.css"/>
 </head>
 <body>
-${bodyHtml}${footnotesSection}
+  <section epub:type="chapter" role="doc-chapter">
+${bodyHtml}
+  </section>${footnotesSection}
 </body>
 </html>
 `;
@@ -3660,7 +3663,7 @@ function buildNavXhtml(
   }
   const pageListNav =
     pageListEntries.length > 0
-      ? `\n  <nav epub:type="page-list" id="page-list" hidden="hidden">\n    <h2>Pages</h2>\n    <ol>\n${pageListEntries
+      ? `\n  <nav epub:type="page-list" role="doc-pagelist" id="page-list" hidden="hidden">\n    <h2>Pages</h2>\n    <ol>\n${pageListEntries
           .map(
             (p) =>
               `      <li><a href="${escapeXml(p.fileName)}#page-${p.pageNumber}">${p.pageNumber}</a></li>`
@@ -3677,13 +3680,13 @@ function buildNavXhtml(
   <link rel="stylesheet" type="text/css" href="styles.css"/>
 </head>
 <body>
-  <nav epub:type="toc" id="toc">
+  <nav epub:type="toc" role="doc-toc" id="toc">
     <h1>${escapeXml(tocTitle)}</h1>
     <ol>
 ${tocItems}
     </ol>
   </nav>
-  <nav epub:type="landmarks" id="landmarks" hidden="hidden">
+  <nav epub:type="landmarks" id="landmarks" aria-label="${isArabic ? "المعالم" : "Landmarks"}" hidden="hidden">
     <h2>Landmarks</h2>
     <ol>
 ${coverLandmark}      <li><a epub:type="toc" href="nav.xhtml">${escapeXml(tocTitle)}</a></li>
@@ -3758,6 +3761,33 @@ function buildContentOpf(
     ? `    <meta name="cover" content="cover-image"/>\n`
     : "";
 
+  const hasVisualContent = Boolean(cover || embeddedImages.length > 0);
+  const hasPageBreaks = book.chapters.some((ch) =>
+    ch.blocks.some((b) => b.type === "pagebreak")
+  );
+  const accessibilityFeatures = [
+    "structuralNavigation",
+    "tableOfContents",
+    "readingOrder",
+    "displayTransformability",
+    ...(hasVisualContent ? ["alternativeText"] : []),
+    ...(hasPageBreaks ? ["pageNavigation"] : []),
+  ];
+  const accessibilityMeta = [
+    `    <meta property="schema:accessMode">textual</meta>`,
+    ...(hasVisualContent
+      ? [`    <meta property="schema:accessMode">visual</meta>`]
+      : []),
+    `    <meta property="schema:accessModeSufficient">textual</meta>`,
+    ...accessibilityFeatures.map(
+      (f) => `    <meta property="schema:accessibilityFeature">${f}</meta>`
+    ),
+    `    <meta property="schema:accessibilityHazard">noFlashingHazard</meta>`,
+    `    <meta property="schema:accessibilityHazard">noSoundHazard</meta>`,
+    `    <meta property="schema:accessibilityHazard">noMotionSimulationHazard</meta>`,
+    `    <meta property="schema:accessibilitySummary">Reflowable EPUB 3 with logical reading order, structural navigation, table of contents, and screen-reader/text-to-speech compatibility.</meta>`,
+  ].join("\n") + "\n";
+
   const coverManifest = cover
     ? `    <item id="cover-image" href="images/${escapeXml(cover.fileName)}" media-type="${cover.mimeType}" properties="cover-image"/>\n    <item id="cover-page" href="cover.xhtml" media-type="application/xhtml+xml"/>\n`
     : "";
@@ -3800,7 +3830,7 @@ function buildContentOpf(
     <dc:creator id="creator">${safeAuthor}</dc:creator>
     <dc:language>${safeLang}</dc:language>
 ${subjectMeta}    <meta property="dcterms:modified">${escapeXml(modified)}</meta>
-${coverMeta}  </metadata>
+${accessibilityMeta}${coverMeta}  </metadata>
   <manifest>
     <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
     <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
@@ -4181,19 +4211,19 @@ function buildFixedLayoutNavXhtml(
   <link rel="stylesheet" type="text/css" href="styles.css"/>
 </head>
 <body>
-  <nav epub:type="toc" id="toc">
+  <nav epub:type="toc" role="doc-toc" id="toc">
     <h1>${escapeXml(tocTitle)}</h1>
     <ol>
 ${tocItems.join("\n")}
     </ol>
   </nav>
-  <nav epub:type="landmarks" id="landmarks" hidden="hidden">
+  <nav epub:type="landmarks" id="landmarks" aria-label="${escapeXml(landmarksTitle)}" hidden="hidden">
     <h2>${escapeXml(landmarksTitle)}</h2>
     <ol>
 ${coverLandmark}      <li><a epub:type="bodymatter" href="page-001.xhtml">${isRtl ? "ابدأ القراءة" : "Start Reading"}</a></li>
     </ol>
   </nav>
-  <nav epub:type="page-list" id="page-list" hidden="hidden">
+  <nav epub:type="page-list" role="doc-pagelist" id="page-list" hidden="hidden">
     <h2>${escapeXml(pagesTitle)}</h2>
     <ol>
 ${pageListItems.join("\n")}
@@ -4394,6 +4424,16 @@ ${subjectLine}    <meta property="dcterms:modified">${escapeXml(modified)}</meta
     <meta name="fixed-layout" content="true"/>
     <meta name="original-resolution" content="${refW}x${refH}"/>
     <meta name="orientation-lock" content="none"/>
+    <meta property="schema:accessMode">visual</meta>
+    <meta property="schema:accessModeSufficient">visual</meta>
+    <meta property="schema:accessibilityFeature">tableOfContents</meta>
+    <meta property="schema:accessibilityFeature">readingOrder</meta>
+    <meta property="schema:accessibilityFeature">pageNavigation</meta>
+    <meta property="schema:accessibilityFeature">alternativeText</meta>
+    <meta property="schema:accessibilityHazard">noFlashingHazard</meta>
+    <meta property="schema:accessibilityHazard">noSoundHazard</meta>
+    <meta property="schema:accessibilityHazard">noMotionSimulationHazard</meta>
+    <meta property="schema:accessibilitySummary">Fixed-layout visual EPUB 3 publication preserving original illustrated pages, colors, and page-list navigation.</meta>
 ${coverMetaLine}  </metadata>
   <manifest>
 ${manifestItems.join("\n")}
