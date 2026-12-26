@@ -26,11 +26,40 @@ export interface InlineSpan {
   code?: boolean;
 }
 
+export interface ExtractedImage {
+  id: string;
+  pageNumber: number;
+  x: number;
+  y: number; // top edge in PDF coordinates (bigger = higher on page)
+  width: number;
+  height: number;
+  pixelWidth: number;
+  pixelHeight: number;
+  bytes: Uint8Array;
+  dataUrl: string;
+  mimeType: "image/jpeg" | "image/png";
+  fingerprint: string;
+}
+
+export interface ExtractedOutlineItem {
+  title: string;
+  pageNumber: number;
+  level: number;
+}
+
+export interface FootnoteEntry {
+  id: string;
+  marker: string;
+  text: string;
+  spans: InlineSpan[];
+}
+
 export interface ExtractedPage {
   pageNumber: number;
   width: number;
   height: number;
   items: RawTextItem[];
+  images?: ExtractedImage[];
 }
 
 export interface CoverImage {
@@ -79,6 +108,8 @@ export interface ExtractedPdfData {
   direction: TextDirection;
   textQuality: TextQualityReport;
   extractedCover: CoverImage | null;
+  outline?: ExtractedOutlineItem[];
+  metadataSubject?: string;
 }
 
 export interface ExtractionProgress {
@@ -95,12 +126,14 @@ export interface ConversionOptions {
   smartReflow: boolean;
   autoChapters: boolean;
   includeCover: boolean;
+  includeImages?: boolean;
 }
 
 export interface BookMetadata {
   title: string;
   author: string;
   language: string;
+  subject?: string;
 }
 
 export interface RichTextLine {
@@ -111,7 +144,16 @@ export interface RichTextLine {
 export type ContentBlock =
   | { type: "h1" | "h2" | "p"; text: string; spans: InlineSpan[] }
   | { type: "blockquote"; text: string; paragraphs: RichTextLine[] }
-  | { type: "ul" | "ol"; text: string; items: RichTextLine[] };
+  | { type: "ul" | "ol"; text: string; items: RichTextLine[] }
+  | {
+      type: "image";
+      text: string;
+      image: ExtractedImage;
+      caption?: string;
+      captionSpans?: InlineSpan[];
+    }
+  | { type: "hr"; text: string }
+  | { type: "pagebreak"; text: string; pageNumber: number };
 
 export type ContentBlockType = ContentBlock["type"];
 
@@ -120,6 +162,8 @@ export interface Chapter {
   fileName: string;
   title: string;
   blocks: ContentBlock[];
+  footnotes?: FootnoteEntry[];
+  pageNumbers?: number[];
 }
 
 export interface BookStats {
@@ -129,6 +173,8 @@ export interface BookStats {
   strippedLinesCount: number;
   medianFontSize: number;
   columnsDetectedPages: number;
+  imageCount: number;
+  footnoteCount: number;
 }
 
 export interface ProcessedBook {
@@ -458,9 +504,31 @@ export function wrapArabicBidiSegments(
   return segments;
 }
 
+const INLINE_URL_SPLIT_RE = /(https?:\/\/[^\s<>()]+)/gi;
+
+function escapeTextWithClickableLinks(text: string, isRtl: boolean): string {
+  const parts = text.split(INLINE_URL_SPLIT_RE);
+  return parts
+    .map((part) => {
+      if (!part) return "";
+      if (/^https?:\/\//i.test(part)) {
+        const cleanUrl = part.replace(/[.,;:!?)'"]+$/, "");
+        const trailing = part.slice(cleanUrl.length);
+        const safeUrl = escapeXml(cleanUrl);
+        const link = isRtl
+          ? `<a href="${safeUrl}"><bdi dir="ltr">${safeUrl}</bdi></a>`
+          : `<a href="${safeUrl}">${safeUrl}</a>`;
+        return link + escapeXml(trailing);
+      }
+      return escapeXml(part);
+    })
+    .join("");
+}
+
 /**
  * Renders merged InlineSpans to strictly XML-escaped XHTML with optional
- * <bdi dir="ltr"> isolation for embedded LTR segments inside RTL content.
+ * <bdi dir="ltr"> isolation for embedded LTR segments inside RTL content and
+ * clickable external hyperlinks.
  */
 export function renderSpansToXhtml(
   spans: InlineSpan[],
@@ -475,14 +543,19 @@ export function renderSpansToXhtml(
       let inner = "";
       if (isRtl) {
         inner = wrapArabicBidiSegments(span.text)
-          .map((seg) =>
-            seg.isLtr
-              ? `<bdi dir="ltr">${escapeXml(seg.text)}</bdi>`
-              : escapeXml(seg.text)
-          )
+          .map((seg) => {
+            if (seg.isLtr) {
+              if (/^https?:\/\//i.test(seg.text)) {
+                const safeUrl = escapeXml(seg.text);
+                return `<a href="${safeUrl}"><bdi dir="ltr">${safeUrl}</bdi></a>`;
+              }
+              return `<bdi dir="ltr">${escapeXml(seg.text)}</bdi>`;
+            }
+            return escapeXml(seg.text);
+          })
           .join("");
       } else {
-        inner = escapeXml(span.text);
+        inner = escapeTextWithClickableLinks(span.text, false);
       }
 
       if (span.code) inner = `<code>${inner}</code>`;
@@ -2274,6 +2347,13 @@ function buildContentBlocks(
 
   for (let i = 0; i < allLines.length; i += 1) {
     const line = allLines[i];
+    if (SCENE_BREAK_RE.test(line.text.trim())) {
+      blocks.push({ type: "hr", text: "* * *" });
+      prevLine = line;
+      prevBlockType = "hr";
+      continue;
+    }
+
     let headingLevel = options.autoChapters
       ? classifyHeading(line, medianFontSize)
       : null;
@@ -2604,11 +2684,243 @@ function buildContentBlocks(
 function countWords(blocks: ContentBlock[]): number {
   let count = 0;
   for (const block of blocks) {
-    const trimmed = block.text.trim();
+    if (block.type === "hr" || block.type === "pagebreak") continue;
+    const text =
+      block.type === "image" ? block.caption || "" : block.text;
+    const trimmed = text.trim();
     if (!trimmed) continue;
     count += trimmed.split(/\s+/).length;
   }
   return count;
+}
+
+const SCENE_BREAK_RE =
+  /^(?:[*•●▪✦❖❦§~]{2,10}|(?:\*\s+){2,5}\*|[-–—]{3,12}|(?:-\s+){2,5}-)$/;
+const CAPTION_LINE_RE =
+  /^(?:figure|fig\.?|table|plate|diagram|chart|image|illustration|photo|شكل|صورة|رسم|جدول|لوحة)\s*[\(\[]?[\d\u0660-\u0669]+/i;
+const FOOTNOTE_START_RE =
+  /^[\(\[]?(\d{1,2}|[\u0660-\u0669]{1,2})[\)\].:\-]\s+(.+)/;
+
+interface FilteredImageEntry {
+  image: ExtractedImage;
+  caption?: string;
+  captionSpans?: InlineSpan[];
+}
+
+function filterAndPairImages(
+  extracted: ExtractedPdfData,
+  filteredPages: VisualLine[][],
+  options: ConversionOptions,
+  medianFontSize: number
+): {
+  imagesByPage: Map<number, FilteredImageEntry[]>;
+  cleanedPages: VisualLine[][];
+} {
+  const imagesByPage = new Map<number, FilteredImageEntry[]>();
+  const cleanedPages = filteredPages.map((p) => [...p]);
+
+  if (
+    options.includeImages === false ||
+    extracted.textQuality.status === "scanned"
+  ) {
+    return { imagesByPage, cleanedPages };
+  }
+
+  // Count how many distinct pages each image fingerprint appears on (strip repeating logos/watermarks).
+  const fpPages = new Map<string, Set<number>>();
+  for (const page of extracted.pages) {
+    for (const img of page.images ?? []) {
+      let set = fpPages.get(img.fingerprint);
+      if (!set) {
+        set = new Set<number>();
+        fpPages.set(img.fingerprint, set);
+      }
+      set.add(page.pageNumber);
+    }
+  }
+
+  const linesByPageNumber = new Map<number, VisualLine[]>();
+  for (const lines of cleanedPages) {
+    if (lines.length > 0) {
+      linesByPageNumber.set(lines[0].pageNumber, lines);
+    }
+  }
+
+  for (const page of extracted.pages) {
+    const rawImgs = page.images ?? [];
+    if (rawImgs.length === 0) continue;
+
+    const pageArea = Math.max(1, (page.width || 612) * (page.height || 792));
+    const pageLines = linesByPageNumber.get(page.pageNumber) ?? [];
+    const pageWords = pageLines.reduce(
+      (sum, l) => sum + (l.text.trim() ? l.text.trim().split(/\s+/).length : 0),
+      0
+    );
+
+    const kept: FilteredImageEntry[] = [];
+    const consumedLineIndices = new Set<number>();
+
+    for (const img of rawImgs) {
+      // Drop repeating logos/watermarks appearing on >= 3 distinct pages.
+      if ((fpPages.get(img.fingerprint)?.size ?? 0) >= 3) continue;
+
+      const imgAreaRatio = (img.width * img.height) / pageArea;
+
+      // Drop Page 1 cover duplicate when cover extraction is enabled.
+      if (
+        options.includeCover &&
+        page.pageNumber === 1 &&
+        imgAreaRatio >= 0.55
+      ) {
+        continue;
+      }
+
+      // Drop full-page background/parchment images that have body text overlaid on top.
+      if (imgAreaRatio >= 0.82 && pageWords >= 30) {
+        continue;
+      }
+
+      const imgBottom = img.y - img.height;
+      const imgTop = img.y;
+      const maxCaptionDist = Math.max(36, medianFontSize * 3.5);
+      let caption: string | undefined;
+      let captionSpans: InlineSpan[] | undefined;
+
+      // Pair closest caption line immediately below or above the image.
+      let bestIdx = -1;
+      let bestDist = Infinity;
+      for (let idx = 0; idx < pageLines.length; idx += 1) {
+        if (consumedLineIndices.has(idx)) continue;
+        const line = pageLines[idx];
+        if (line.text.length > 160 || !CAPTION_LINE_RE.test(line.text)) continue;
+
+        const distBelow = imgBottom - line.y;
+        const distAbove = line.y - imgTop;
+        const dist =
+          distBelow >= -medianFontSize && distBelow <= maxCaptionDist
+            ? Math.abs(distBelow)
+            : distAbove >= -medianFontSize && distAbove <= maxCaptionDist
+            ? Math.abs(distAbove) + 10
+            : Infinity;
+
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestIdx = idx;
+        }
+      }
+
+      if (bestIdx !== -1) {
+        consumedLineIndices.add(bestIdx);
+        caption = pageLines[bestIdx].text;
+        captionSpans = pageLines[bestIdx].spans;
+      }
+
+      kept.push({ image: img, caption, captionSpans });
+    }
+
+    if (kept.length > 0) {
+      kept.sort((a, b) => b.image.y - a.image.y);
+      imagesByPage.set(page.pageNumber, kept);
+    }
+
+    if (consumedLineIndices.size > 0) {
+      const targetIdx = cleanedPages.findIndex(
+        (arr) => arr.length > 0 && arr[0].pageNumber === page.pageNumber
+      );
+      if (targetIdx !== -1) {
+        cleanedPages[targetIdx] = cleanedPages[targetIdx].filter(
+          (_, idx) => !consumedLineIndices.has(idx)
+        );
+      }
+    }
+  }
+
+  return { imagesByPage, cleanedPages };
+}
+
+function extractFootnotesFromPages(
+  pages: VisualLine[][],
+  medianFontSize: number,
+  isScannedOrOcr: boolean
+): {
+  bodyPages: VisualLine[][];
+  footnotesByPage: Map<number, FootnoteEntry[]>;
+} {
+  const footnotesByPage = new Map<number, FootnoteEntry[]>();
+  if (isScannedOrOcr) {
+    return { bodyPages: pages, footnotesByPage };
+  }
+
+  const bodyPages = pages.map((pageLines) => {
+    if (pageLines.length === 0) return pageLines;
+    const pageNumber = pageLines[0].pageNumber;
+    const notes: FootnoteEntry[] = [];
+    const removed = new Set<number>();
+
+    let activeNote: FootnoteEntry | null = null;
+    for (let i = 0; i < pageLines.length; i += 1) {
+      const line = pageLines[i];
+      const inBottomZone = line.topRatio > 0.72;
+      const isSmallFont = line.fontSize < medianFontSize * 0.92;
+
+      if (inBottomZone && isSmallFont && !line.isOcr) {
+        const match = line.text.match(FOOTNOTE_START_RE);
+        if (match) {
+          const marker = match[1];
+          const id = `fn-p${pageNumber}-${marker}`;
+          const prefixLen = line.text.length - match[2].length;
+          const noteSpans = stripLeadingMarkerFromSpans(
+            mergeAdjacentSpans(line.spans),
+            prefixLen
+          );
+          activeNote = {
+            id,
+            marker,
+            text: match[2].trim(),
+            spans: noteSpans.length > 0 ? noteSpans : [{ text: match[2].trim() }],
+          };
+          notes.push(activeNote);
+          removed.add(i);
+          continue;
+        }
+        if (activeNote) {
+          activeNote.spans = appendSpans(activeNote.spans, line.spans);
+          activeNote.text = spansToPlainText(activeNote.spans);
+          removed.add(i);
+          continue;
+        }
+      } else {
+        activeNote = null;
+      }
+    }
+
+    if (notes.length > 0) {
+      footnotesByPage.set(pageNumber, notes);
+      return pageLines.filter((_, idx) => !removed.has(idx));
+    }
+    return pageLines;
+  });
+
+  return { bodyPages, footnotesByPage };
+}
+
+function linkFootnoteRefsInHtml(
+  html: string,
+  pageFootnotes: FootnoteEntry[]
+): string {
+  if (pageFootnotes.length === 0) return html;
+  let out = html;
+  for (const fn of pageFootnotes) {
+    const escapedMarker = fn.marker.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const refRe = new RegExp(`(?:\\[${escapedMarker}\\]|\\(${escapedMarker}\\))`);
+    if (refRe.test(out)) {
+      out = out.replace(
+        refRe,
+        `<a epub:type="noteref" role="doc-noteref" class="noteref" href="#${escapeXml(fn.id)}" id="fnref-${escapeXml(fn.id)}"><sup>[${escapeXml(fn.marker)}]</sup></a>`
+      );
+    }
+  }
+  return out;
 }
 
 function formatChapterFileName(index: number): string {
@@ -2617,7 +2929,8 @@ function formatChapterFileName(index: number): string {
 
 /**
  * Pure transformation stage: splits columns, detects cross-page headers/footers,
- * preserves inline formatting/blockquotes/lists, and builds Kindle-ready chapters.
+ * pairs in-book images & captions, extracts footnotes, uses PDF outline bookmarks
+ * when present, preserves inline formatting/blockquotes/lists, and builds Kindle-ready chapters.
  */
 export function processPdfToChapters(
   extracted: ExtractedPdfData,
@@ -2660,7 +2973,133 @@ export function processPdfToChapters(
       ? "rtl"
       : "ltr";
 
-  const blocks = buildContentBlocks(filteredPages, options, medianFontSize);
+  const { imagesByPage, cleanedPages: pagesAfterCaptions } =
+    filterAndPairImages(extracted, filteredPages, options, medianFontSize);
+
+  const { bodyPages, footnotesByPage } = extractFootnotesFromPages(
+    pagesAfterCaptions,
+    medianFontSize,
+    extracted.textQuality.status === "scanned"
+  );
+
+  // Track which PDF page starts each block so we can attach images, footnotes, pagebreaks,
+  // and honor embedded PDF outline bookmarks.
+  const pageOutlineTargets = new Map<number, ExtractedOutlineItem>();
+  if (
+    options.autoChapters &&
+    Array.isArray(extracted.outline) &&
+    extracted.outline.length >= 2
+  ) {
+    for (const item of extracted.outline) {
+      if (
+        item.pageNumber >= 1 &&
+        item.pageNumber <= extracted.pageCount &&
+        !pageOutlineTargets.has(item.pageNumber)
+      ) {
+        pageOutlineTargets.set(item.pageNumber, item);
+      }
+    }
+  }
+  const useOutlineChapters = pageOutlineTargets.size >= 2;
+
+  const blocks: ContentBlock[] = [];
+  const blockPageNumbers: number[] = [];
+
+  // Process page-by-page so images interleave at their exact vertical position,
+  // scene breaks become <hr/>, and pagebreak markers enable Kindle print page-list.
+  const pageMap = new Map<number, VisualLine[]>();
+  for (const lines of bodyPages) {
+    if (lines.length > 0) pageMap.set(lines[0].pageNumber, lines);
+  }
+  const orderedPageNumbers = extracted.pages
+    .map((p) => p.pageNumber)
+    .filter((pn) => (pageMap.get(pn)?.length ?? 0) > 0 || (imagesByPage.get(pn)?.length ?? 0) > 0);
+
+  for (const pn of orderedPageNumbers) {
+    const lines = pageMap.get(pn) ?? [];
+    const pageImages = imagesByPage.get(pn) ?? [];
+
+    blocks.push({ type: "pagebreak", text: "", pageNumber: pn });
+    blockPageNumbers.push(pn);
+
+    const outlineHit = useOutlineChapters ? pageOutlineTargets.get(pn) : undefined;
+    if (outlineHit) {
+      blocks.push({
+        type: "h1",
+        text: outlineHit.title,
+        spans: [{ text: outlineHit.title }],
+      });
+      blockPageNumbers.push(pn);
+    }
+
+    // Build vertical segments splitting text lines around images by Y position.
+    let dedupedOutlineH1 = false;
+    let remainingLines = [...lines];
+    for (const imgEntry of pageImages) {
+      const above = remainingLines.filter((l) => l.y >= imgEntry.image.y);
+      const below = remainingLines.filter((l) => l.y < imgEntry.image.y);
+
+      if (above.length > 0) {
+        const segBlocks = buildContentBlocks([above], options, medianFontSize);
+        for (const b of segBlocks) {
+          if (
+            outlineHit &&
+            !dedupedOutlineH1 &&
+            b.type === "h1" &&
+            b.text.trim().toLowerCase() === outlineHit.title.trim().toLowerCase()
+          ) {
+            dedupedOutlineH1 = true;
+            continue;
+          }
+          const mapped: ContentBlock =
+            b.type === "p" && SCENE_BREAK_RE.test(b.text.trim())
+              ? { type: "hr", text: "* * *" }
+              : b;
+          blocks.push(mapped);
+          blockPageNumbers.push(pn);
+        }
+      }
+
+      blocks.push({
+        type: "image",
+        text: imgEntry.caption || "",
+        image: imgEntry.image,
+        ...(imgEntry.caption
+          ? { caption: imgEntry.caption, captionSpans: imgEntry.captionSpans }
+          : {}),
+      });
+      blockPageNumbers.push(pn);
+
+      remainingLines = below;
+    }
+
+    if (remainingLines.length > 0) {
+      const segBlocks = buildContentBlocks(
+        [remainingLines],
+        options,
+        medianFontSize
+      );
+      for (const b of segBlocks) {
+        // Avoid duplicating an outline heading if an identical h1 immediately follows.
+        if (
+          outlineHit &&
+          !dedupedOutlineH1 &&
+          b.type === "h1" &&
+          b.text.trim().toLowerCase() === outlineHit.title.trim().toLowerCase()
+        ) {
+          dedupedOutlineH1 = true;
+          continue;
+        }
+        const mapped: ContentBlock =
+          b.type === "p" && SCENE_BREAK_RE.test(b.text.trim())
+            ? { type: "hr", text: "* * *" }
+            : b;
+        blocks.push(mapped);
+        blockPageNumbers.push(pn);
+      }
+    }
+  }
+
   const titleFallback =
     fallbackTitle?.trim() ||
     extracted.suggestedTitle ||
@@ -2677,22 +3116,36 @@ export function processPdfToChapters(
     if (splitTag) {
       let currentTitle = direction === "rtl" ? "مقدمة" : "Introduction";
       let currentBlocks: ContentBlock[] = [];
+      let currentBlockPages: number[] = [];
 
       const flushChapter = () => {
         if (currentBlocks.length === 0) return;
         const idx = chapters.length + 1;
+        const pageNumbers = Array.from(new Set(currentBlockPages)).sort(
+          (a, b) => a - b
+        );
+        const chapterFootnotes: FootnoteEntry[] = [];
+        for (const pn of pageNumbers) {
+          const fnList = footnotesByPage.get(pn);
+          if (fnList) chapterFootnotes.push(...fnList);
+        }
         chapters.push({
           id: `chapter-${idx}`,
           fileName: formatChapterFileName(idx),
           title: currentTitle,
           blocks: currentBlocks,
+          ...(chapterFootnotes.length > 0 ? { footnotes: chapterFootnotes } : {}),
+          ...(pageNumbers.length > 0 ? { pageNumbers } : {}),
         });
         currentBlocks = [];
+        currentBlockPages = [];
       };
 
-      for (const block of blocks) {
+      for (let i = 0; i < blocks.length; i += 1) {
+        const block = blocks[i];
+        const pn = blockPageNumbers[i];
         const hasBodyContent = currentBlocks.some(
-          (b) => b.type !== "h1" && b.type !== "h2"
+          (b) => b.type !== "h1" && b.type !== "h2" && b.type !== "pagebreak"
         );
         const isTinyFrontMatterStub =
           chapters.length === 0 &&
@@ -2705,14 +3158,31 @@ export function processPdfToChapters(
           hasBodyContent &&
           !isTinyFrontMatterStub
         ) {
+          const carriedBreaks: Array<{ block: ContentBlock; page: number }> = [];
+          while (
+            currentBlocks.length > 0 &&
+            currentBlocks[currentBlocks.length - 1].type === "pagebreak"
+          ) {
+            carriedBreaks.unshift({
+              block: currentBlocks.pop()!,
+              page: currentBlockPages.pop()!,
+            });
+          }
           flushChapter();
           currentTitle = block.text.slice(0, 120);
+          for (const cb of carriedBreaks) {
+            currentBlocks.push(cb.block);
+            currentBlockPages.push(cb.page);
+          }
           currentBlocks.push(block);
+          currentBlockPages.push(pn);
         } else if (block.type === splitTag) {
           currentTitle = block.text.slice(0, 120);
           currentBlocks.push(block);
+          currentBlockPages.push(pn);
         } else {
           currentBlocks.push(block);
+          currentBlockPages.push(pn);
         }
       }
       flushChapter();
@@ -2734,18 +3204,31 @@ export function processPdfToChapters(
               spans: [{ text: emptyMessage }],
             },
           ];
+    const allPages = Array.from(new Set(blockPageNumbers)).sort((a, b) => a - b);
+    const allFootnotes: FootnoteEntry[] = [];
+    for (const pn of allPages) {
+      const fnList = footnotesByPage.get(pn);
+      if (fnList) allFootnotes.push(...fnList);
+    }
     chapters = [
       {
         id: "chapter-1",
         fileName: formatChapterFileName(1),
         title: titleFallback,
         blocks: fallbackBlocks,
+        ...(allFootnotes.length > 0 ? { footnotes: allFootnotes } : {}),
+        ...(allPages.length > 0 ? { pageNumbers: allPages } : {}),
       },
     ];
   }
 
   const allBlocks = chapters.flatMap((c) => c.blocks);
   const paragraphCount = allBlocks.filter((b) => b.type === "p").length;
+  const imageCount = allBlocks.filter((b) => b.type === "image").length;
+  const footnoteCount = chapters.reduce(
+    (sum, c) => sum + (c.footnotes?.length ?? 0),
+    0
+  );
   const totalWords = countWords(allBlocks);
 
   return {
@@ -2758,6 +3241,8 @@ export function processPdfToChapters(
       strippedLinesCount: strippedCount,
       medianFontSize: Number(medianFontSize.toFixed(1)),
       columnsDetectedPages,
+      imageCount,
+      footnoteCount,
     },
   };
 }
@@ -2928,6 +3413,54 @@ nav#toc ol {
 nav#toc li {
   margin: 0.4em 0;
 }
+
+figure.book-figure {
+  margin: 1.2em 0;
+  text-align: center;
+  page-break-inside: avoid;
+  break-inside: avoid;
+}
+
+img.book-image {
+  max-width: 100%;
+  height: auto;
+  display: block;
+  margin: 0 auto;
+}
+
+figcaption {
+  font-size: 0.88em;
+  font-style: italic;
+  margin-top: 0.45em;
+  text-align: center;
+}
+
+hr.scene-break {
+  border: 0;
+  border-top: 1px solid currentColor;
+  width: 35%;
+  margin: 1.6em auto;
+  opacity: 0.45;
+}
+
+a.noteref {
+  text-decoration: none;
+}
+
+section.footnotes {
+  margin-top: 2em;
+  padding-top: 0.8em;
+  border-top: 1px solid currentColor;
+  font-size: 0.88em;
+}
+
+aside.footnote {
+  margin: 0.7em 0;
+}
+
+aside.footnote p {
+  text-indent: 0;
+}
 `;
 }
 
@@ -2957,13 +3490,36 @@ function buildCoverXhtml(
 `;
 }
 
-function renderBlockToXhtml(block: ContentBlock, isRtl: boolean): string {
+function renderBlockToXhtml(
+  block: ContentBlock,
+  isRtl: boolean,
+  imageHrefMap: Map<string, string>,
+  chapterFootnotes: FootnoteEntry[]
+): string {
+  if (block.type === "pagebreak") {
+    return `  <span epub:type="pagebreak" role="doc-pagebreak" id="page-${block.pageNumber}" aria-label="${block.pageNumber}"/>`;
+  }
+  if (block.type === "hr") {
+    return `  <hr class="scene-break"/>`;
+  }
+  if (block.type === "image") {
+    const href = imageHrefMap.get(block.image.id);
+    if (!href) return "";
+    const altText = escapeXml(block.caption || "Book illustration");
+    const captionHtml = block.caption
+      ? `\n    <figcaption>${block.captionSpans ? renderSpansToXhtml(block.captionSpans, isRtl) : escapeXml(block.caption)}</figcaption>`
+      : "";
+    return `  <figure class="book-figure">\n    <img class="book-image" src="${escapeXml(href)}" alt="${altText}"/>${captionHtml}\n  </figure>`;
+  }
   if (block.type === "h1" || block.type === "h2") {
     const inner = renderSpansToXhtml(block.spans, isRtl, { omitBold: true });
     return `  <${block.type}>${inner}</${block.type}>`;
   }
   if (block.type === "p") {
-    const inner = renderSpansToXhtml(block.spans, isRtl);
+    const inner = linkFootnoteRefsInHtml(
+      renderSpansToXhtml(block.spans, isRtl),
+      chapterFootnotes
+    );
     return `  <p>${inner}</p>`;
   }
   if (block.type === "blockquote") {
@@ -2984,15 +3540,28 @@ function renderBlockToXhtml(block: ContentBlock, isRtl: boolean): string {
 function buildChapterXhtml(
   chapter: Chapter,
   language: string,
-  direction: TextDirection
+  direction: TextDirection,
+  imageHrefMap: Map<string, string>
 ): string {
   const safeLang = escapeXml(language || "en");
   const safeTitle = escapeXml(chapter.title);
   const isRtl = direction === "rtl";
   const dirAttr = isRtl ? ' dir="rtl"' : "";
+  const footnotes = chapter.footnotes ?? [];
   const bodyHtml = chapter.blocks
-    .map((block) => renderBlockToXhtml(block, isRtl))
+    .map((block) => renderBlockToXhtml(block, isRtl, imageHrefMap, footnotes))
+    .filter(Boolean)
     .join("\n");
+
+  const footnotesSection =
+    footnotes.length > 0
+      ? `\n  <section epub:type="footnotes" class="footnotes">\n${footnotes
+          .map(
+            (fn) =>
+              `    <aside epub:type="footnote" role="doc-footnote" class="footnote" id="${escapeXml(fn.id)}">\n      <p><a href="#fnref-${escapeXml(fn.id)}">${escapeXml(fn.marker)}.</a> ${renderSpansToXhtml(fn.spans, isRtl)}</p>\n    </aside>`
+          )
+          .join("\n")}\n  </section>`
+      : "";
 
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE html>
@@ -3003,7 +3572,7 @@ function buildChapterXhtml(
   <link rel="stylesheet" type="text/css" href="styles.css"/>
 </head>
 <body>
-${bodyHtml}
+${bodyHtml}${footnotesSection}
 </body>
 </html>
 `;
@@ -3037,6 +3606,29 @@ function buildNavXhtml(
     ? `      <li><a epub:type="bodymatter" href="${escapeXml(firstChapter.fileName)}">${escapeXml(startLabel)}</a></li>\n`
     : "";
 
+  const pageListEntries: Array<{ pageNumber: number; fileName: string }> = [];
+  const seenPages = new Set<number>();
+  for (const chapter of chapters) {
+    for (const block of chapter.blocks) {
+      if (block.type === "pagebreak" && !seenPages.has(block.pageNumber)) {
+        seenPages.add(block.pageNumber);
+        pageListEntries.push({
+          pageNumber: block.pageNumber,
+          fileName: chapter.fileName,
+        });
+      }
+    }
+  }
+  const pageListNav =
+    pageListEntries.length > 0
+      ? `\n  <nav epub:type="page-list" id="page-list" hidden="hidden">\n    <h2>Pages</h2>\n    <ol>\n${pageListEntries
+          .map(
+            (p) =>
+              `      <li><a href="${escapeXml(p.fileName)}#page-${p.pageNumber}">${p.pageNumber}</a></li>`
+          )
+          .join("\n")}\n    </ol>\n  </nav>`
+      : "";
+
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE html>
 <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="${safeLang}" lang="${safeLang}"${dirAttr}>
@@ -3057,7 +3649,7 @@ ${tocItems}
     <ol>
 ${coverLandmark}      <li><a epub:type="toc" href="nav.xhtml">${escapeXml(tocTitle)}</a></li>
 ${startLandmark}    </ol>
-  </nav>
+  </nav>${pageListNav}
 </body>
 </html>
 `;
@@ -3107,11 +3699,15 @@ function buildContentOpf(
   direction: TextDirection,
   uid: string,
   modified: string,
-  cover: { fileName: string; mimeType: "image/jpeg" | "image/png" } | null
+  cover: { fileName: string; mimeType: "image/jpeg" | "image/png" } | null,
+  embeddedImages: Array<{ id: string; fileName: string; mimeType: "image/jpeg" | "image/png" }> = []
 ): string {
   const safeTitle = escapeXml(metadata.title.trim() || "Untitled Book");
   const safeAuthor = escapeXml(metadata.author.trim() || "Unknown Author");
   const safeLang = escapeXml(metadata.language.trim() || "en");
+  const subjectMeta = metadata.subject?.trim()
+    ? `    <dc:subject>${escapeXml(metadata.subject.trim())}</dc:subject>\n`
+    : "";
   const isArabic = metadata.language.toLowerCase().startsWith("ar");
   const tocGuideTitle = isArabic ? "فهرس المحتويات" : "Table of Contents";
   const coverGuideTitle = isArabic ? "الغلاف" : "Cover";
@@ -3126,6 +3722,14 @@ function buildContentOpf(
   const coverManifest = cover
     ? `    <item id="cover-image" href="images/${escapeXml(cover.fileName)}" media-type="${cover.mimeType}" properties="cover-image"/>\n    <item id="cover-page" href="cover.xhtml" media-type="application/xhtml+xml"/>\n`
     : "";
+
+  const figuresManifest = embeddedImages
+    .map(
+      (img) =>
+        `    <item id="${escapeXml(img.id)}" href="images/${escapeXml(img.fileName)}" media-type="${img.mimeType}"/>`
+    )
+    .join("\n");
+  const figuresManifestBlock = figuresManifest ? `${figuresManifest}\n` : "";
 
   const chapterManifest = book.chapters
     .map(
@@ -3156,13 +3760,13 @@ function buildContentOpf(
     <dc:title>${safeTitle}</dc:title>
     <dc:creator id="creator">${safeAuthor}</dc:creator>
     <dc:language>${safeLang}</dc:language>
-    <meta property="dcterms:modified">${escapeXml(modified)}</meta>
+${subjectMeta}    <meta property="dcterms:modified">${escapeXml(modified)}</meta>
 ${coverMeta}  </metadata>
   <manifest>
     <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
     <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
     <item id="css" href="styles.css" media-type="text/css"/>
-${coverManifest}${chapterManifest}
+${coverManifest}${figuresManifestBlock}${chapterManifest}
   </manifest>
   <spine toc="ncx"${spineDirAttr}>
 ${coverSpine}${chapterSpine}
@@ -3211,10 +3815,34 @@ export function buildKindleEpubZip(
     );
   }
 
+  // Embed interior book images in reading order.
+  const imageHrefMap = new Map<string, string>();
+  const embeddedImages: Array<{
+    id: string;
+    fileName: string;
+    mimeType: "image/jpeg" | "image/png";
+  }> = [];
+  let figIndex = 0;
+  for (const chapter of book.chapters) {
+    for (const block of chapter.blocks) {
+      if (block.type !== "image" || block.image.bytes.byteLength === 0) continue;
+      if (imageHrefMap.has(block.image.id)) continue;
+      figIndex += 1;
+      const ext = block.image.mimeType === "image/png" ? "png" : "jpg";
+      const fileName = `fig-${String(figIndex).padStart(3, "0")}.${ext}`;
+      const id = `fig-${String(figIndex).padStart(3, "0")}`;
+      imageHrefMap.set(block.image.id, `images/${fileName}`);
+      embeddedImages.push({ id, fileName, mimeType: block.image.mimeType });
+      zip.file(`OEBPS/images/${fileName}`, block.image.bytes, {
+        compression: "STORE",
+      });
+    }
+  }
+
   for (const chapter of book.chapters) {
     zip.file(
       `OEBPS/${chapter.fileName}`,
-      buildChapterXhtml(chapter, language, direction)
+      buildChapterXhtml(chapter, language, direction, imageHrefMap)
     );
   }
 
@@ -3227,11 +3855,12 @@ export function buildKindleEpubZip(
     "OEBPS/content.opf",
     buildContentOpf(
       book,
-      { title, author, language },
+      { title, author, language, subject: metadata.subject },
       direction,
       uid,
       modified,
-      coverSpec
+      coverSpec,
+      embeddedImages
     )
   );
 
@@ -4262,9 +4891,380 @@ export function extractPageItemsFromOperatorList(
   return items;
 }
 
+const MAX_BOOK_IMAGES = 120;
+const MAX_BOOK_IMAGE_BYTES = 32 * 1024 * 1024; // 32 MB budget (safe for Send to Kindle 50MB email / 200MB web)
+
+interface PdfImageObjectLike {
+  width?: number;
+  height?: number;
+  data?: Uint8Array | Uint8ClampedArray;
+  bitmap?: ImageBitmap;
+  kind?: number;
+}
+
+function resolvePdfObjWithTimeout(
+  store: PDFPageProxy["objs"],
+  objId: string,
+  timeoutMs = 300
+): Promise<PdfImageObjectLike | null> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (val: PdfImageObjectLike | null) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      resolve(val);
+    };
+    const timer = window.setTimeout(() => finish(null), timeoutMs);
+    try {
+      const immediate = store.get(objId, (resolved: unknown) => {
+        finish(
+          resolved && typeof resolved === "object"
+            ? (resolved as PdfImageObjectLike)
+            : null
+        );
+      });
+      if (immediate && typeof immediate === "object") {
+        finish(immediate as PdfImageObjectLike);
+      }
+    } catch {
+      finish(null);
+    }
+  });
+}
+
+function computePixelFingerprint(
+  data: Uint8ClampedArray,
+  width: number,
+  height: number
+): { fingerprint: string; isUniform: boolean } {
+  const step = Math.max(4, Math.floor(data.length / 256) & ~3);
+  let hash = 2166136261 >>> 0;
+  let firstR = -1;
+  let firstG = -1;
+  let firstB = -1;
+  let isUniform = true;
+
+  for (let i = 0; i < data.length; i += step) {
+    const r = data[i];
+    const g = data[i + 1];
+    const b = data[i + 2];
+    if (firstR === -1) {
+      firstR = r;
+      firstG = g;
+      firstB = b;
+    } else if (
+      Math.abs(r - firstR) > 6 ||
+      Math.abs(g - firstG) > 6 ||
+      Math.abs(b - firstB) > 6
+    ) {
+      isUniform = false;
+    }
+    hash ^= (r >> 3) ^ ((g >> 3) << 5) ^ ((b >> 3) << 10);
+    hash = Math.imul(hash, 16777619) >>> 0;
+  }
+
+  return {
+    fingerprint: `${width}x${height}:${hash.toString(16)}`,
+    isUniform,
+  };
+}
+
 /**
- * Extracts text geometry, rich font metadata (bold/italic/monospace), Arabic/RTL
- * direction, text quality report, and Page 1 cover image from a PDF File.
+ * Extracts embedded images/diagrams from a PDF page's operator list in PDF coordinates.
+ * Handles both pdf.js v5 `bitmap` objects and raw RGB/RGBA/1BPP buffers, skips tiny icons
+ * or solid divider bars, composites onto white for dark-mode Kindle safety, and releases
+ * canvas memory immediately.
+ */
+async function extractPageImagesFromOperatorList(
+  page: PDFPageProxy,
+  opList: OpListLike,
+  viewport: { width: number; height: number; rotation: number; transform: number[] },
+  ops: Record<string, number>,
+  pdfjsUtil: { transform: (m1: number[], m2: number[]) => number[] },
+  pageNumber: number,
+  budget: { remainingCount: number; remainingBytes: number }
+): Promise<ExtractedImage[]> {
+  if (budget.remainingCount <= 0 || budget.remainingBytes <= 0) return [];
+
+  let ctm = [1, 0, 0, 1, 0, 0];
+  const stack: number[][] = [];
+  const extracted: ExtractedImage[] = [];
+
+  for (let i = 0; i < opList.fnArray.length; i += 1) {
+    if (budget.remainingCount <= 0 || budget.remainingBytes <= 0) break;
+
+    const fn = opList.fnArray[i];
+    const args = (opList.argsArray[i] ?? []) as unknown[];
+
+    if (fn === ops.save) {
+      stack.push([...ctm]);
+      continue;
+    }
+    if (fn === ops.restore) {
+      ctm = stack.pop() ?? [1, 0, 0, 1, 0, 0];
+      continue;
+    }
+    if (fn === ops.transform) {
+      ctm = mulMatrix(ctm, argsToMatrix(args));
+      continue;
+    }
+
+    const isPaintImage =
+      fn === ops.paintImageXObject || fn === ops.paintInlineImageXObject;
+    if (!isPaintImage) continue;
+
+    // Project PDF unit square (0,0)-(1,1) through CTM to compute rendered bounding box.
+    const rawCorners: Array<[number, number]> = [
+      [ctm[4], ctm[5]],
+      [ctm[4] + ctm[0], ctm[5] + ctm[1]],
+      [ctm[4] + ctm[2], ctm[5] + ctm[3]],
+      [ctm[4] + ctm[0] + ctm[2], ctm[5] + ctm[1] + ctm[3]],
+    ];
+
+    const corners =
+      viewport.rotation !== 0
+        ? rawCorners.map(([px, py]): [number, number] => {
+            const tm = pdfjsUtil.transform(viewport.transform, [
+              1,
+              0,
+              0,
+              1,
+              px,
+              py,
+            ]);
+            return [tm[4], viewport.height - tm[5]];
+          })
+        : rawCorners;
+
+    const xs = corners.map((c) => c[0]);
+    const ys = corners.map((c) => c[1]);
+    const minX = Math.max(0, Math.min(...xs));
+    const maxX = Math.min(viewport.width, Math.max(...xs));
+    const minY = Math.max(0, Math.min(...ys));
+    const maxY = Math.min(viewport.height, Math.max(...ys));
+    const rectW = maxX - minX;
+    const rectH = maxY - minY;
+
+    // Skip tiny icons/bullets and ultra-thin divider bars before decoding pixels.
+    if (rectW < 48 || rectH < 48) continue;
+    const aspect = Math.max(rectW / rectH, rectH / rectW);
+    if (aspect > 10) continue;
+
+    let imgObj: PdfImageObjectLike | null = null;
+    if (fn === ops.paintInlineImageXObject) {
+      if (args[0] && typeof args[0] === "object") {
+        imgObj = args[0] as PdfImageObjectLike;
+      }
+    } else if (typeof args[0] === "string") {
+      const objId = args[0];
+      const store = objId.startsWith("g_") ? page.commonObjs : page.objs;
+      imgObj = await resolvePdfObjWithTimeout(store, objId, 300);
+    }
+
+    if (!imgObj) continue;
+    const srcW = Number(imgObj.width || imgObj.bitmap?.width || 0);
+    const srcH = Number(imgObj.height || imgObj.bitmap?.height || 0);
+    if (srcW < 40 || srcH < 40) continue;
+
+    const scale = Math.min(1, 1200 / srcW, 1600 / srcH);
+    const outW = Math.max(1, Math.round(srcW * scale));
+    const outH = Math.max(1, Math.round(srcH * scale));
+
+    const canvas = document.createElement("canvas");
+    canvas.width = outW;
+    canvas.height = outH;
+    try {
+      const ctx = canvas.getContext("2d", { willReadFrequently: true });
+      if (!ctx) continue;
+
+      // Composite onto white background so transparent dark-line diagrams stay readable in Dark Mode.
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, outW, outH);
+
+      let drew = false;
+      if (imgObj.bitmap) {
+        if (viewport.rotation === 0 && ctm[3] < 0) {
+          ctx.save();
+          ctx.translate(0, outH);
+          ctx.scale(1, -1);
+          ctx.drawImage(imgObj.bitmap, 0, 0, outW, outH);
+          ctx.restore();
+        } else {
+          ctx.drawImage(imgObj.bitmap, 0, 0, outW, outH);
+        }
+        drew = true;
+      } else if (imgObj.data && imgObj.data.byteLength > 0) {
+        const raw = imgObj.data;
+        const pixelCount = srcW * srcH;
+        const rgba = new Uint8ClampedArray(pixelCount * 4);
+        if (raw.length === pixelCount * 4) {
+          rgba.set(raw);
+          drew = true;
+        } else if (raw.length === pixelCount * 3) {
+          for (let p = 0, q = 0; p < raw.length; p += 3, q += 4) {
+            rgba[q] = raw[p];
+            rgba[q + 1] = raw[p + 1];
+            rgba[q + 2] = raw[p + 2];
+            rgba[q + 3] = 255;
+          }
+          drew = true;
+        } else if (raw.length >= Math.ceil(srcW / 8) * srcH) {
+          const rowBytes = Math.ceil(srcW / 8);
+          for (let y = 0; y < srcH; y += 1) {
+            for (let x = 0; x < srcW; x += 1) {
+              const byteVal = raw[y * rowBytes + (x >> 3)];
+              const bit = (byteVal >> (7 - (x & 7))) & 1;
+              const v = bit ? 255 : 0;
+              const q = (y * srcW + x) * 4;
+              rgba[q] = v;
+              rgba[q + 1] = v;
+              rgba[q + 2] = v;
+              rgba[q + 3] = 255;
+            }
+          }
+          drew = true;
+        }
+
+        if (drew) {
+          const tmpCanvas = document.createElement("canvas");
+          tmpCanvas.width = srcW;
+          tmpCanvas.height = srcH;
+          try {
+            const tmpCtx = tmpCanvas.getContext("2d");
+            if (tmpCtx) {
+              tmpCtx.putImageData(new ImageData(rgba, srcW, srcH), 0, 0);
+              if (viewport.rotation === 0 && ctm[3] < 0) {
+                ctx.save();
+                ctx.translate(0, outH);
+                ctx.scale(1, -1);
+                ctx.drawImage(tmpCanvas, 0, 0, outW, outH);
+                ctx.restore();
+              } else {
+                ctx.drawImage(tmpCanvas, 0, 0, outW, outH);
+              }
+            } else {
+              drew = false;
+            }
+          } finally {
+            tmpCanvas.width = 0;
+            tmpCanvas.height = 0;
+          }
+        }
+      }
+
+      if (!drew) continue;
+
+      const renderedData = ctx.getImageData(0, 0, outW, outH).data;
+      if (isImageDataMostlyBlank(renderedData, 8, 0.003)) continue;
+      const { fingerprint, isUniform } = computePixelFingerprint(
+        renderedData,
+        outW,
+        outH
+      );
+      if (isUniform) continue;
+
+      const dataUrl = canvas.toDataURL("image/jpeg", 0.84);
+      const bytes = dataUrlToBytes(dataUrl);
+      if (bytes.byteLength === 0 || bytes.byteLength > budget.remainingBytes) {
+        continue;
+      }
+
+      budget.remainingCount -= 1;
+      budget.remainingBytes -= bytes.byteLength;
+
+      extracted.push({
+        id: `img-p${pageNumber}-${extracted.length + 1}`,
+        pageNumber,
+        x: minX,
+        y: maxY,
+        width: rectW,
+        height: rectH,
+        pixelWidth: outW,
+        pixelHeight: outH,
+        bytes,
+        dataUrl,
+        mimeType: "image/jpeg",
+        fingerprint,
+      });
+    } catch {
+      // Skip individual undecodable image cleanly.
+    } finally {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
+  }
+
+  return extracted;
+}
+
+/**
+ * Extracts PDF Outline (bookmarks) mapped to 1-based page numbers so books with
+ * embedded bookmark trees get accurate Kindle chapters & Table of Contents.
+ */
+async function extractPdfOutline(
+  pdf: Awaited<ReturnType<typeof import("pdfjs-dist")["getDocument"]>["promise"]>
+): Promise<ExtractedOutlineItem[]> {
+  try {
+    const rawOutline = await pdf.getOutline();
+    if (!rawOutline || rawOutline.length === 0) return [];
+
+    const result: ExtractedOutlineItem[] = [];
+    const seen = new Set<string>();
+
+    const walk = async (
+      nodes: NonNullable<typeof rawOutline>,
+      level: number
+    ) => {
+      for (const node of nodes) {
+        if (result.length >= 120) return;
+        const cleanTitle = normalizeArabicText(node.title || "")
+          .replace(/\s+/g, " ")
+          .trim();
+        if (cleanTitle && node.dest) {
+          try {
+            const dest =
+              typeof node.dest === "string"
+                ? await pdf.getDestination(node.dest)
+                : node.dest;
+            const ref = Array.isArray(dest) ? dest[0] : null;
+            if (ref && typeof ref === "object") {
+              const pageIdx = await pdf.getPageIndex(
+                ref as Parameters<typeof pdf.getPageIndex>[0]
+              );
+              const pageNumber = pageIdx + 1;
+              const dedupeKey = `${pageNumber}|${cleanTitle.toLowerCase()}`;
+              if (
+                pageNumber >= 1 &&
+                pageNumber <= pdf.numPages &&
+                !seen.has(dedupeKey)
+              ) {
+                seen.add(dedupeKey);
+                result.push({ title: cleanTitle.slice(0, 120), pageNumber, level });
+              }
+            }
+          } catch {
+            // Skip unresolvable bookmark target.
+          }
+        }
+        if (level < 2 && Array.isArray(node.items) && node.items.length > 0) {
+          await walk(node.items, level + 1);
+        }
+      }
+    };
+
+    await walk(rawOutline, 1);
+    result.sort((a, b) => a.pageNumber - b.pageNumber || a.level - b.level);
+    return result;
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Extracts text geometry, embedded in-book images, PDF outline bookmarks, rich font
+ * metadata (bold/italic/monospace), Arabic/RTL direction, text quality report, and
+ * Page 1 cover image from a PDF File.
  */
 export async function extractPdfDocument(
   file: File,
@@ -4309,6 +5309,7 @@ export async function extractPdfDocument(
     const totalPages = pdf.numPages;
     let suggestedTitle = cleanTitleFromFilename(file.name);
     let suggestedAuthor = "";
+    let metadataSubject = "";
 
     try {
       const meta = await pdf.getMetadata();
@@ -4327,25 +5328,43 @@ export async function extractPdfDocument(
       ) {
         suggestedAuthor = normalizeArabicText(info.Author).trim();
       }
+      if (
+        info &&
+        typeof info.Subject === "string" &&
+        info.Subject.trim().length > 0
+      ) {
+        metadataSubject = normalizeArabicText(info.Subject).trim();
+      }
     } catch {
       // Metadata is optional; fall back to filename.
     }
+
+    const outline = await extractPdfOutline(pdf);
 
     const pages: ExtractedPage[] = [];
     let extractedCover: CoverImage | null = null;
     let foundNonBlankCover = false;
     const maxCoverScanPage = Math.min(5, totalPages);
+    let nativeTextPagesSoFar = 0;
+    const imageBudget = {
+      remainingCount: MAX_BOOK_IMAGES,
+      remainingBytes: MAX_BOOK_IMAGE_BYTES,
+    };
 
     for (let pageNumber = 1; pageNumber <= totalPages; pageNumber += 1) {
       const page = await pdf.getPage(pageNumber);
       const viewport = page.getViewport({ scale: 1 });
       const textContent = await page.getTextContent();
       const styles = textContent.styles ?? {};
+      if (textContent.items.length > 0) {
+        nativeTextPagesSoFar += 1;
+      }
 
-      // Only resolve operator list when embedded text exists (avoids decoding huge scanned images).
+      // Only resolve operator list when embedded text exists (or once we know it's a native-text
+      // book so illustration-only interior pages are still captured), skipping pure scanned PDFs.
       let opList: Awaited<ReturnType<PDFPageProxy["getOperatorList"]>> | null =
         null;
-      if (textContent.items.length > 0) {
+      if (textContent.items.length > 0 || nativeTextPagesSoFar >= 2) {
         try {
           opList = await page.getOperatorList();
         } catch {
@@ -4455,11 +5474,35 @@ export async function extractPdfDocument(
         });
       }
 
+      let pageImages: ExtractedImage[] = [];
+      if (
+        opList &&
+        imageBudget.remainingCount > 0 &&
+        imageBudget.remainingBytes > 0
+      ) {
+        try {
+          pageImages = await extractPageImagesFromOperatorList(
+            page,
+            opList,
+            viewport,
+            pdfjs.OPS as unknown as Record<string, number>,
+            pdfjs.Util as unknown as {
+              transform: (m1: number[], m2: number[]) => number[];
+            },
+            pageNumber,
+            imageBudget
+          );
+        } catch {
+          pageImages = [];
+        }
+      }
+
       pages.push({
         pageNumber,
         width: viewport.width,
         height: viewport.height,
         items,
+        ...(pageImages.length > 0 ? { images: pageImages } : {}),
       });
 
       if (!foundNonBlankCover && pageNumber <= maxCoverScanPage) {
@@ -4529,6 +5572,8 @@ export async function extractPdfDocument(
       direction,
       textQuality,
       extractedCover,
+      ...(outline.length > 0 ? { outline } : {}),
+      ...(metadataSubject ? { metadataSubject } : {}),
     };
   } finally {
     await loadingTask.destroy();
@@ -4625,6 +5670,7 @@ export async function extractPdfWithOcr(
 
   let suggestedTitle = cleanTitleFromFilename(file.name);
   let suggestedAuthor = "";
+  let metadataSubject = "";
   try {
     const meta = await pdf.getMetadata();
     const info = meta?.info as Record<string, unknown> | undefined;
@@ -4642,9 +5688,18 @@ export async function extractPdfWithOcr(
     ) {
       suggestedAuthor = normalizeArabicText(info.Author).trim();
     }
+    if (
+      info &&
+      typeof info.Subject === "string" &&
+      info.Subject.trim().length > 0
+    ) {
+      metadataSubject = normalizeArabicText(info.Subject).trim();
+    }
   } catch {
     // Metadata is optional.
   }
+
+  const outline = await extractPdfOutline(pdf);
 
   const scheduler = tesseract.createScheduler();
   const TESSDATA_STD_URL = "https://tessdata.projectnaptha.com/4.0.0";
@@ -5076,6 +6131,8 @@ export async function extractPdfWithOcr(
       direction,
       textQuality,
       extractedCover,
+      ...(outline.length > 0 ? { outline } : {}),
+      ...(metadataSubject ? { metadataSubject } : {}),
     };
   } finally {
     if (bilingualWorkerPromise) {

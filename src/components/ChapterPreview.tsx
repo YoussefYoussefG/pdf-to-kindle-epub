@@ -74,8 +74,15 @@ export function ChapterPreview({
 }: ChapterPreviewProps) {
   const [showToc, setShowToc] = useState(false);
   const firstChapter = book.chapters[0];
-  const previewBlocks = firstChapter ? firstChapter.blocks.slice(0, 48) : [];
-  const hasMoreBlocks = firstChapter ? firstChapter.blocks.length > 48 : false;
+  const previewBlocks = firstChapter
+    ? firstChapter.blocks
+        .filter((b) => b.type !== "pagebreak")
+        .slice(0, 48)
+    : [];
+  const totalVisibleBlocks = firstChapter
+    ? firstChapter.blocks.filter((b) => b.type !== "pagebreak").length
+    : 0;
+  const hasMoreBlocks = totalVisibleBlocks > 48;
   const isRtl = isRtlLanguage(bookLanguage) || book.direction === "rtl";
 
   return (
@@ -265,6 +272,28 @@ export function ChapterPreview({
                     </ol>
                   );
                 }
+                if (block.type === "hr") {
+                  return <hr key={index} className="scene-break" />;
+                }
+                if (block.type === "image") {
+                  return (
+                    <figure key={index} className="book-figure">
+                      {/* eslint-disable-next-line @next/next/no-img-element */}
+                      <img
+                        src={block.image.dataUrl}
+                        alt={block.caption || "Book illustration"}
+                        className="book-image"
+                      />
+                      {block.caption && (
+                        <figcaption>
+                          {block.captionSpans
+                            ? renderInlineSpans(block.captionSpans, isRtl)
+                            : block.caption}
+                        </figcaption>
+                      )}
+                    </figure>
+                  );
+                }
                 if (block.type === "p") {
                   return (
                     <p key={index}>{renderInlineSpans(block.spans, isRtl)}</p>
@@ -275,14 +304,23 @@ export function ChapterPreview({
             ) : (
               <p>{strings.noReadableText}</p>
             )}
+            {firstChapter?.footnotes && firstChapter.footnotes.length > 0 && (
+              <section className="footnotes" aria-label="Footnotes">
+                {firstChapter.footnotes.map((fn) => (
+                  <aside key={fn.id} className="footnote">
+                    <p>
+                      <strong>{fn.marker}.</strong>{" "}
+                      {renderInlineSpans(fn.spans, isRtl)}
+                    </p>
+                  </aside>
+                ))}
+              </section>
+            )}
           </div>
 
           {hasMoreBlocks && (
             <p className="mt-6 border-t border-dashed border-[#E5DDD0] pt-4 text-center text-xs text-[#78716C] dark:border-[#332E29] dark:text-[#8A8178]">
-              {strings.moreBlocksNote(
-                previewBlocks.length,
-                firstChapter.blocks.length
-              )}
+              {strings.moreBlocksNote(previewBlocks.length, totalVisibleBlocks)}
             </p>
           )}
         </div>

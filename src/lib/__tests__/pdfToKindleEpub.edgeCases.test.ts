@@ -257,10 +257,11 @@ describe("PDF-to-Kindle text-fidelity edge cases", () => {
     };
 
     const book = processPdfToChapters(makeExtracted([page]), DEFAULT_OPTS);
-    expect(book.chapters[0].blocks[0].text).toBe(
+    const visible = book.chapters[0].blocks.filter((b) => b.type !== "pagebreak");
+    expect(visible[0].text).toBe(
       "This paragraph demonstrates a continuous soft hyphen wrap and élément wrap cleanly."
     );
-    expect(book.chapters[0].blocks[0].text).not.toContain("\u00AD");
+    expect(visible[0].text).not.toContain("\u00AD");
   });
 
   it("7. handles Arabic year suffixes without false OCR triggers and recognizes Arabic chapter keywords", () => {
@@ -280,7 +281,8 @@ describe("PDF-to-Kindle text-fidelity edge cases", () => {
       makeExtracted([page], { suggestedLanguage: "ar", direction: "rtl" }),
       DEFAULT_OPTS
     );
-    expect(book.chapters[0].blocks[0].type).toBe("h1");
+    const visible = book.chapters[0].blocks.filter((b) => b.type !== "pagebreak");
+    expect(visible[0].type).toBe("h1");
   });
 
   it("8. keeps separated Arabic-Indic & ASCII digits LTR and wraps accented Latin names/phrases in single <bdi>", () => {
@@ -300,7 +302,8 @@ describe("PDF-to-Kindle text-fidelity edge cases", () => {
       makeExtracted([rtlDigitsPage], { suggestedLanguage: "ar", direction: "rtl" }),
       DEFAULT_OPTS
     );
-    expect(book.chapters[0].blocks[0].text).toContain("١٩٥٣");
+    const visible = book.chapters[0].blocks.filter((b) => b.type !== "pagebreak");
+    expect(visible[0].text).toContain("١٩٥٣");
 
     const segs = wrapArabicBidiSegments("انظر كتاب Écrits (Jacques Lacan, 1953) للمؤلف.");
     expect(segs.some((s) => s.isLtr && s.text.includes("Écrits"))).toBe(true);
@@ -323,8 +326,9 @@ describe("PDF-to-Kindle text-fidelity edge cases", () => {
       makeExtracted([page], { suggestedLanguage: "ar", direction: "rtl" }),
       DEFAULT_OPTS
     );
-    expect(book.chapters[0].blocks[0].text).not.toContain("( 1953 )");
-    expect(book.chapters[0].blocks[0].text).toContain("(1953)");
+    const visible = book.chapters[0].blocks.filter((b) => b.type !== "pagebreak");
+    expect(visible[0].text).not.toContain("( 1953 )");
+    expect(visible[0].text).toContain("(1953)");
   });
 
   it("10. preserves novel dialogue em-dashes, detects bold numbered chapters, and avoids false blockquotes on centered text or 2em dialogue", () => {
@@ -345,10 +349,11 @@ describe("PDF-to-Kindle text-fidelity edge cases", () => {
       ],
     };
     const book = processPdfToChapters(makeExtracted([page]), DEFAULT_OPTS);
-    expect(book.chapters[0].blocks[0].type).toBe("h1");
-    expect(book.chapters[0].blocks.some((b) => b.type === "ul")).toBe(false);
-    expect(book.chapters[0].blocks.some((b) => b.type === "ol")).toBe(false);
-    expect(book.chapters[0].blocks.some((b) => b.type === "blockquote")).toBe(false);
+    const visible = book.chapters[0].blocks.filter((b) => b.type !== "pagebreak");
+    expect(visible[0].type).toBe("h1");
+    expect(visible.some((b) => b.type === "ul")).toBe(false);
+    expect(visible.some((b) => b.type === "ol")).toBe(false);
+    expect(visible.some((b) => b.type === "blockquote")).toBe(false);
   });
 
   it("11. protects body Chapter 1/2/3 from header stripping and does not strip English words like 'did' or 'civil'", () => {
@@ -420,8 +425,9 @@ describe("PDF-to-Kindle text-fidelity edge cases", () => {
       ],
     };
     const book = processPdfToChapters(makeExtracted([page]), DEFAULT_OPTS);
-    expect(book.chapters[0].blocks.length).toBe(1);
-    expect(book.chapters[0].blocks[0].text).toContain("(Smith 2020) argued");
+    const visible = book.chapters[0].blocks.filter((b) => b.type !== "pagebreak");
+    expect(visible.length).toBe(1);
+    expect(visible[0].text).toContain("(Smith 2020) argued");
 
     const zip = buildKindleEpubZip(
       book,
@@ -496,7 +502,177 @@ describe("PDF-to-Kindle text-fidelity edge cases", () => {
     expect(book.stats.chapterCount).toBe(2);
     expect(book.chapters[0].title).toContain("القسم الأول");
     expect(book.chapters[1].title).toContain("القسم الثاني");
-    expect(book.chapters[0].blocks[0].type).toBe("p");
-    expect(book.chapters[0].blocks[0].text).toContain("المشروع القومي للترجمة");
+    const visible = book.chapters[0].blocks.filter((b) => b.type !== "pagebreak");
+    expect(visible[0].type).toBe("p");
+    expect(visible[0].text).toContain("المشروع القومي للترجمة");
+  });
+
+  it("17. embeds interior images with captions in reading order, strips repeating logos & cover dupes, and respects includeImages=false", async () => {
+    const sampleImgBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
+    const makeImg = (
+      id: string,
+      pageNumber: number,
+      y: number,
+      w: number,
+      h: number,
+      fingerprint: string
+    ) => ({
+      id,
+      pageNumber,
+      x: 100,
+      y,
+      width: w,
+      height: h,
+      pixelWidth: w,
+      pixelHeight: h,
+      bytes: sampleImgBytes,
+      dataUrl: "data:image/jpeg;base64,/9j/4AAQ",
+      mimeType: "image/jpeg" as const,
+      fingerprint,
+    });
+
+    const pages: ExtractedPage[] = [
+      {
+        pageNumber: 1,
+        width: 612,
+        height: 792,
+        items: [makeItem({ str: "Opening page text.", x: 72, y: 700, width: 200 })],
+        images: [
+          // Repeating header logo on pages 1, 2, 3 -> MUST be stripped
+          makeImg("logo-1", 1, 770, 80, 60, "80x60:logo"),
+          // Page 1 huge cover duplicate (>=55% area) -> MUST be stripped when includeCover=true
+          makeImg("cov-1", 1, 750, 500, 650, "500x650:cover"),
+        ],
+      },
+      {
+        pageNumber: 2,
+        width: 612,
+        height: 792,
+        items: [
+          makeItem({ str: "Intro paragraph before diagram.", x: 72, y: 700, width: 300 }),
+          makeItem({ str: "Figure 1: System Architecture", x: 100, y: 400, width: 200 }),
+          makeItem({ str: "Closing paragraph after diagram.", x: 72, y: 340, width: 300 }),
+        ],
+        images: [
+          makeImg("logo-2", 2, 770, 80, 60, "80x60:logo"),
+          makeImg("fig-p2", 2, 620, 320, 200, "320x200:arch"),
+        ],
+      },
+      {
+        pageNumber: 3,
+        width: 612,
+        height: 792,
+        items: [makeItem({ str: "Final page paragraph.", x: 72, y: 700, width: 200 })],
+        images: [makeImg("logo-3", 3, 770, 80, 60, "80x60:logo")],
+      },
+    ];
+
+    const book = processPdfToChapters(
+      makeExtracted(pages),
+      { ...DEFAULT_OPTS, includeCover: true, includeImages: true }
+    );
+    expect(book.stats.imageCount).toBe(1);
+    const imgBlock = book.chapters[0].blocks.find((b) => b.type === "image");
+    expect(imgBlock && imgBlock.type === "image" ? imgBlock.caption : "").toBe(
+      "Figure 1: System Architecture"
+    );
+
+    const zip = buildKindleEpubZip(
+      book,
+      { title: "Illustrated Book", author: "Author", language: "en", subject: "Architecture" },
+      null
+    );
+    expect(zip.file("OEBPS/images/fig-001.jpg")).not.toBeNull();
+    const opf = await zip.file("OEBPS/content.opf")!.async("string");
+    expect(opf).toContain('href="images/fig-001.jpg"');
+    expect(opf).toContain("<dc:subject>Architecture</dc:subject>");
+    const ch1 = await zip.file("OEBPS/chapter-001.xhtml")!.async("string");
+    expect(ch1).toContain('<figure class="book-figure">');
+    expect(ch1).toContain('<img class="book-image" src="images/fig-001.jpg"');
+    expect(ch1).toContain("<figcaption>Figure 1: System Architecture</figcaption>");
+
+    // Toggle OFF skips all interior images
+    const noImgBook = processPdfToChapters(
+      makeExtracted(pages),
+      { ...DEFAULT_OPTS, includeCover: true, includeImages: false }
+    );
+    expect(noImgBook.stats.imageCount).toBe(0);
+  });
+
+  it("18. emits PDF outline chapters, page-list, scene breaks, clickable URLs, and Kindle pop-up footnotes", async () => {
+    const pages: ExtractedPage[] = [
+      {
+        pageNumber: 1,
+        width: 612,
+        height: 792,
+        items: [
+          makeItem({ str: "Opening text references a note [1] and visits https://example.com today.", x: 72, y: 700, width: 420 }),
+          makeItem({ str: "* * *", x: 260, y: 650, width: 60 }),
+          makeItem({ str: "After the scene break comes a new thought.", x: 72, y: 600, width: 320 }),
+          // Bottom-zone smaller-font footnote
+          makeItem({ str: "1. This is a Kindle popup footnote explanation.", x: 72, y: 90, width: 300, fontSize: 9 }),
+        ],
+      },
+      {
+        pageNumber: 2,
+        width: 612,
+        height: 792,
+        images: [
+          {
+            id: "ch2-img",
+            pageNumber: 2,
+            x: 100,
+            y: 500,
+            width: 240,
+            height: 160,
+            pixelWidth: 240,
+            pixelHeight: 160,
+            bytes: new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]),
+            mimeType: "image/jpeg",
+            dataUrl: "data:image/jpeg;base64,/9j/4AAQ",
+            fingerprint: "ch2-img-fp",
+          },
+        ],
+        items: [
+          makeItem({ str: "Bookmark Two", x: 72, y: 720, width: 180, fontSize: 18, isBold: true }),
+          makeItem({ str: "Second chapter content from bookmark outline.", x: 72, y: 660, width: 320 }),
+        ],
+      },
+    ];
+
+    const book = processPdfToChapters(
+      makeExtracted(pages, {
+        outline: [
+          { title: "Bookmark One", pageNumber: 1, level: 1 },
+          { title: "Bookmark Two", pageNumber: 2, level: 1 },
+        ],
+      }),
+      DEFAULT_OPTS
+    );
+
+    expect(book.stats.chapterCount).toBe(2);
+    expect(book.chapters[0].title).toBe("Bookmark One");
+    expect(book.chapters[1].title).toBe("Bookmark Two");
+    expect(book.stats.footnoteCount).toBe(1);
+
+    const zip = buildKindleEpubZip(
+      book,
+      { title: "Kindle Features", author: "Author", language: "en" },
+      null
+    );
+    const ch1 = await zip.file("OEBPS/chapter-001.xhtml")!.async("string");
+    const ch2 = await zip.file("OEBPS/chapter-002.xhtml")!.async("string");
+    const nav = await zip.file("OEBPS/nav.xhtml")!.async("string");
+
+    expect(ch1).toContain('<hr class="scene-break"/>');
+    expect(ch1).toContain('<a href="https://example.com">https://example.com</a>');
+    expect(ch1).toContain('epub:type="noteref"');
+    expect(ch1).toContain('epub:type="footnote"');
+    expect(ch1).toContain('epub:type="pagebreak"');
+    expect(ch2.match(/<h1>Bookmark Two<\/h1>/g)?.length ?? 0).toBe(1);
+    expect(nav).toContain('epub:type="page-list"');
+    expect(nav).toContain('href="chapter-001.xhtml#page-1"');
+    expect(nav).toContain('href="chapter-002.xhtml#page-2"');
+    expect(nav).not.toContain('href="chapter-001.xhtml#page-2"');
   });
 });

@@ -63,6 +63,9 @@ export interface UiStrings {
   chapterBadge: (n: number) => string;
   toggleCoverTitle: string;
   toggleCoverDesc: string;
+  toggleImagesTitle: string;
+  toggleImagesDesc: string;
+  imagesBadge: (n: number) => string;
   downloadSingle: string;
   downloadAnywaySingle: string;
   downloadSelected: string;
@@ -197,6 +200,10 @@ const EN_STRINGS: UiStrings = {
   toggleCoverTitle: "Extract Page 1 as Kindle Cover",
   toggleCoverDesc:
     "Embed Page 1 (or your custom image) using both EPUB 3 and EPUB 2 cover declarations.",
+  toggleImagesTitle: "Preserve in-book images",
+  toggleImagesDesc:
+    "Keep interior illustrations & diagrams in place with captions while skipping repeating header logos.",
+  imagesBadge: (n) => (n === 1 ? "1 image" : `${n} images`),
   downloadSingle: "Download Kindle EPUB",
   downloadAnywaySingle: "Download Kindle EPUB Anyway",
   downloadSelected: "Download Selected EPUB",
@@ -346,6 +353,10 @@ const AR_STRINGS: UiStrings = {
   toggleCoverTitle: "استخراج الصفحة الأولى كغلاف كيندل",
   toggleCoverDesc:
     "تضمين الصفحة الأولى (أو صورتك المخصصة) بتعريفات EPUB 3 وEPUB 2 للغلاف.",
+  toggleImagesTitle: "الحفاظ على الصور داخل الكتاب",
+  toggleImagesDesc:
+    "نقل الرسوم والصور التوضيحية في نفس مكانها مع التعليقات وتخطي الشعارات المتكررة.",
+  imagesBadge: (n) => (n === 1 ? "صورة واحدة" : `${n} صور`),
   downloadSingle: "تنزيل كتاب كيندل EPUB",
   downloadAnywaySingle: "تنزيل كتاب كيندل EPUB على أي حال",
   downloadSelected: "تنزيل الكتاب المحدد EPUB",

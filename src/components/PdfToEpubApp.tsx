@@ -49,6 +49,7 @@ const DEFAULT_OPTIONS: ConversionOptions = {
   smartReflow: true,
   autoChapters: true,
   includeCover: true,
+  includeImages: true,
 };
 
 function resolveAutoOcrLanguages(
@@ -691,6 +692,7 @@ export function PdfToEpubApp() {
           title: job.title.trim() || "Untitled Book",
           author: job.author.trim() || "Unknown Author",
           language: job.language,
+          subject: job.extractedData.metadataSubject,
         },
         cover
       );
@@ -1093,6 +1095,22 @@ export function PdfToEpubApp() {
                           description={strings.toggleCoverDesc}
                           checked={options.includeCover}
                           onChange={(val) => updateOption("includeCover", val)}
+                        />
+
+                        <ToggleSwitch
+                          id="toggle-images"
+                          label={strings.toggleImagesTitle}
+                          description={strings.toggleImagesDesc}
+                          checked={options.includeImages !== false}
+                          onChange={(val) => updateOption("includeImages", val)}
+                          badge={
+                            options.includeImages !== false &&
+                            processedSelectedBook.stats.imageCount > 0
+                              ? strings.imagesBadge(
+                                  processedSelectedBook.stats.imageCount
+                                )
+                              : undefined
+                          }
                         />
                       </div>
                     </section>
